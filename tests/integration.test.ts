@@ -215,15 +215,30 @@ test("real pi streaming resets the watchdog while a silent tool hits the stall l
 	assert.equal((await runner.scheduler.snapshot()).leases.length, 0);
 });
 
-test("real request cap holds through streamed responses and excludes request queue time from stalls", { timeout: 20000 }, async () => {
+test("real request cap holds through streamed responses and excludes request queue time from stalls", { timeout: 30000 }, async () => {
 	const log = path.join(temp, "request-cap.jsonl");
-	process.env.SUBAGENTS_TEST_REQUEST_LOG = log;
 	const scheduler = new Scheduler(undefined, { concurrency: 4, maxProcesses: 4, maxRequests: 1 });
-	const runner = runnerFor(scheduler, { stallTimeoutMs: 500 });
+	const stallTimeoutMs = 2000;
+	const runner = runnerFor(scheduler, { stallTimeoutMs });
+	const controller = new AbortController();
+	const release = await scheduler.acquireRequest("test-blocker");
+	process.env.SUBAGENTS_TEST_REQUEST_LOG = log;
+	const pending = Array.from({ length: 4 }, () =>
+		runner.run(defaults, worker, "STREAM_PROGRESS", { timeoutSeconds: 22 }, undefined, controller.signal));
 	try {
-		const runs = await Promise.all(Array.from({ length: 4 }, () =>
-			runner.run(defaults, worker, "STREAM_PROGRESS", { timeoutSeconds: 15 })));
-		for (const run of runs) assert.equal(run.status, "ok", `${run.errorMessage}\n${run.stderr}`);
+		// Measure a full stall window *after* admission to the queue, not while
+		// four Pi processes are loading or competing for the scheduler lock.
+		try {
+			await waitForRequestQueue(scheduler, { count: pending.length });
+			await delay(stallTimeoutMs + 200);
+			assert.equal((await scheduler.snapshot()).requests.filter((r) => !r.active).length, pending.length);
+			assert.equal(fs.existsSync(log), false, "a provider started without a permit");
+		} finally { await release(); }
+		const runs = await Promise.all(pending);
+		for (const run of runs) {
+			assert.equal(run.status, "ok", `${run.errorMessage}\n${run.stderr}`);
+			assert.match(fs.readFileSync(run.sessionFile!, "utf8"), /subagents-ex-request-wait/);
+		}
 		const events = fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 		let active = 0;
 		let peak = 0;
@@ -235,7 +250,11 @@ test("real request cap holds through streamed responses and excludes request que
 		assert.deepEqual(tree.requests, []);
 		assert.deepEqual(tree.leases, []);
 		assert.ok(Math.abs(tree.cost - 0.04) < 1e-12);
-	} finally { delete process.env.SUBAGENTS_TEST_REQUEST_LOG; }
+	} finally {
+		controller.abort();
+		await Promise.allSettled(pending);
+		delete process.env.SUBAGENTS_TEST_REQUEST_LOG;
+	}
 });
 
 test("cancellation removes a real model-request waiter without starting its provider", { timeout: 30000 }, async () => {
@@ -259,7 +278,7 @@ test("cancellation removes a real model-request waiter without starting its prov
 		const second = runner.run(defaults, worker, "queued request", { timeoutSeconds: 12 }, undefined, waiter.signal,
 			(run) => { waiterId = run.id; });
 		pending.push(second);
-		await waitForRequestQueue(scheduler, waiterId);
+		await waitForRequestQueue(scheduler, { leaseId: waiterId });
 		waiter.abort();
 		const cancelled = await second;
 		assert.equal(cancelled.status, "aborted", `${cancelled.errorMessage}\n${cancelled.stderr}`);
@@ -280,12 +299,13 @@ test("cancellation removes a real model-request waiter without starting its prov
 	}
 });
 
-async function waitForRequestQueue(scheduler: Scheduler, leaseId: string) {
-	for (let i = 0; i < 300; i++) {
-		if ((await scheduler.snapshot()).requests.some((r) => r.leaseId === leaseId && !r.active)) return;
+async function waitForRequestQueue(scheduler: Scheduler, { count = 1, leaseId }: { count?: number; leaseId?: string }) {
+	for (let i = 0; i < 350; i++) {
+		const queued = (await scheduler.snapshot()).requests.filter((r) => !r.active && (leaseId === undefined || leaseId === r.leaseId));
+		if (queued.length === count) return;
 		await delay(20);
 	}
-	assert.fail(`No queued request for ${leaseId}`);
+	assert.fail(`Expected ${count} queued request(s) for ${leaseId ?? "all workers"}`);
 }
 
 test("actual automatic compaction shares request permits with streamed assistant responses", { timeout: 20000 }, async () => {
@@ -351,9 +371,9 @@ test("cancelling a queued native compaction does not start an unadmitted summari
 		const streamed = runner.run(defaults, worker, "STREAM_PROGRESS", { timeoutSeconds: 20 }, undefined, other.signal,
 			(run) => { streamedId = run.id; });
 		pending.push(streamed);
-		await waitForRequestQueue(scheduler, streamedId);
+		await waitForRequestQueue(scheduler, { leaseId: streamedId });
 		fs.writeFileSync(nativeGate, "");
-		await waitForRequestQueue(scheduler, nativeId);
+		await waitForRequestQueue(scheduler, { leaseId: nativeId });
 		controller.abort();
 		const cancelled = await native;
 		fs.writeFileSync(streamedGate, "");
