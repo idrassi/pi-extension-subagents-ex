@@ -8,20 +8,28 @@ import { promisify } from "node:util";
 
 const execute = promisify(execFile);
 export async function git(args: string[], cwd: string, env: NodeJS.ProcessEnv = {}) {
+	// Git for Windows cannot read Node's os.devNull as a config file. Use a
+	// regular file outside the worker checkout, even for the first git init.
+	const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "evaluation-git-"));
 	try {
+		const config = path.join(scratch, "empty-config");
+		fs.writeFileSync(config, "", { mode: 0o600 });
 		// The caller's shell may select an unrelated repository/index/object store
 		// or inject config. Only explicit helper overrides may redirect Git state.
-		const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
-		const result = await execute("git", ["--no-replace-objects", "-c", "core.quotepath=false",
+		const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+		// A detached post-commit maintenance process can race the integrity snapshot.
+		const result = await execute("git", ["--no-replace-objects", "-c", "maintenance.auto=false", "-c", "core.quotepath=false",
 			"-c", "core.whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol", "-c", "core.autocrlf=false", ...args], {
 			cwd, env: { ...inherited, GIT_NO_REPLACE_OBJECTS: "1", GIT_CONFIG_NOSYSTEM: "1",
-				GIT_CONFIG_SYSTEM: os.devNull, GIT_CONFIG_GLOBAL: os.devNull, GIT_ATTR_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", ...env },
+				GIT_CONFIG_GLOBAL: config, GIT_ATTR_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", ...env },
 			timeout: 15000, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024,
 		});
 		return { code: 0, stdout: result.stdout, stderr: result.stderr };
 	} catch (error) {
 		const e = error as { code?: number; stdout?: string; stderr?: string; message: string };
 		return { code: e.code ?? 1, stdout: e.stdout ?? "", stderr: e.stderr ?? e.message };
+	} finally {
+		fs.rmSync(scratch, { recursive: true, force: true });
 	}
 }
 export async function checkedGit(args: string[], cwd: string): Promise<string> {
@@ -113,8 +121,7 @@ export async function checkIntegrity(cwd: string, baseline: TrialBaseline, allow
 		const trusted = { GIT_DIR: gitDir, GIT_COMMON_DIR: gitDir, GIT_WORK_TREE: cwd,
 			GIT_INDEX_FILE: path.join(gitDir, "index"), GIT_OBJECT_DIRECTORY: path.join(gitDir, "objects"),
 			GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify((await checkedGit(["rev-parse", "--path-format=absolute", "--git-path", "objects"], cwd)).trim()),
-			GIT_CONFIG_GLOBAL: path.join(scratch, "empty-config"), GIT_ATTR_NOSYSTEM: "1" };
-		fs.writeFileSync(trusted.GIT_CONFIG_GLOBAL, "");
+		};
 		const initialized = await git(["init", "--template=", "--initial-branch=main"], scratch, trusted);
 		if (initialized.code) throw new Error(initialized.stderr);
 		fs.mkdirSync(path.join(gitDir, "info"), { recursive: true });

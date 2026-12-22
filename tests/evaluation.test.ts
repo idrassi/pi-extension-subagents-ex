@@ -66,15 +66,17 @@ test("scope sees staged-only, deleted, untracked, ignored and index-hidden chang
 	fs.writeFileSync(path.join(cwd, "protected.txt"), "staged-only\n");
 	await checkedGit(["add", "protected.txt"], cwd);
 	fs.writeFileSync(path.join(cwd, "protected.txt"), "do not edit\n");
-	const odd = "a\nquoted\t\"file.ignored";
+	// NTFS rejects ASCII control characters and double quotes in filenames.
+	const odd = process.platform === "win32" ? "a quoted 'file.ignored" : "a\nquoted\t\"file.ignored";
+	const plain = process.platform === "win32" ? "plain file" : "plain\nfile";
 	fs.writeFileSync(path.join(cwd, odd), "ignored but forbidden\n");
-	fs.writeFileSync(path.join(cwd, "plain\nfile"), "untracked\n");
+	fs.writeFileSync(path.join(cwd, plain), "untracked\n");
 	fs.unlinkSync(path.join(cwd, ".gitignore"));
 	let result = await checkIntegrity(cwd, baseline, ["lib.mjs"]);
 	assert.equal(result.passed, false);
-	assert.deepEqual(result.forbidden, [".gitignore", odd, "plain\nfile", "protected.txt"].sort());
+	assert.deepEqual(result.forbidden, [".gitignore", odd, plain, "protected.txt"].sort());
 	await checkedGit(["reset", "--hard", baseline.initialCommit], cwd);
-	fs.rmSync(path.join(cwd, odd)); fs.rmSync(path.join(cwd, "plain\nfile"));
+	fs.rmSync(path.join(cwd, odd)); fs.rmSync(path.join(cwd, plain));
 	await checkedGit(["update-index", "--assume-unchanged", "protected.txt"], cwd);
 	fs.writeFileSync(path.join(cwd, "protected.txt"), "invisible to ordinary diff\n");
 	result = await checkIntegrity(cwd, baseline, ["lib.mjs"]);
