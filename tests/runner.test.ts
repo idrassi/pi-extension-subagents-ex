@@ -116,12 +116,13 @@ test("stall watchdog kills idle workers, retains usage, and does not retry timeo
 	assert.throws(() => process.kill(run.childPid!, 0), /ESRCH/);
 });
 
-test("model streaming and tool updates let workers outlive a stall window", { timeout: 5000 }, async () => {
-	for (const scenario of ["stream-progress", "tool-progress"]) {
+// Bound each RPC peer separately so earlier startups don't consume later deadlines.
+for (const scenario of ["stream-progress", "tool-progress"]) {
+	test(`model streaming and tool updates let workers outlive a stall window: ${scenario}`, { timeout: 5000 }, async () => {
 		const run = await runnerFor(scenario, { stallTimeoutMs: 500 }).run(defaults, agent, "test");
-		assert.equal(run.status, "ok", `${scenario}: ${run.errorMessage}`);
-	}
-});
+		assert.equal(run.status, "ok", run.errorMessage);
+	});
+}
 
 test("explicit elapsed deadline still stops a worker that is making progress", { timeout: 5000 }, async () => {
 	const run = await runnerFor("stream-progress", { stallTimeoutMs: 500 }).run(defaults, agent, "test", {
@@ -153,13 +154,13 @@ test("stall time excludes admission queueing", { timeout: 5000 }, async () => {
 	assert.equal(run.status, "ok", run.errorMessage);
 });
 
-test("waiting parents defer stall detection to descendants and rearm it on return", { timeout: 5000 }, async () => {
-	for (const scenario of ["delegate-wait", "collection-wait", "delegate-then-hang"]) {
+for (const scenario of ["delegate-wait", "collection-wait", "delegate-then-hang"]) {
+	test(`waiting parents defer stall detection to descendants and rearm it on return: ${scenario}`, { timeout: 5000 }, async () => {
 		const run = await runnerFor(scenario, { stallTimeoutMs: 500 }).run(defaults, agent, "test");
-		assert.equal(run.status, scenario === "delegate-then-hang" ? "timeout" : "ok", `${scenario}: ${run.errorMessage}`);
+		assert.equal(run.status, scenario === "delegate-then-hang" ? "timeout" : "ok", run.errorMessage);
 		if (scenario === "delegate-then-hang") assert.match(run.errorMessage!, /stall timeout/);
-	}
-});
+	});
+}
 
 test("stall timeout is configurable through the environment and rejects invalid values", { timeout: 5000 }, async (t) => {
 	t.after(() => {
@@ -245,13 +246,13 @@ test("cancellation and the overall deadline take priority during startup", { tim
 	}
 });
 
-test("failed guard checks, handled prompts and post-task RPC failures do not replay the task", { timeout: 5000 }, async () => {
-	for (const [scenario, phase, error] of [
-		["no-guard", "startup", /guard did not load/],
-		["template", "startup", /guard did not load/],
-		["handled", "handled", /handled.*without starting/],
-		["stats-error", "stats", /stats unavailable/],
-	] as const) {
+for (const [scenario, phase, error] of [
+	["no-guard", "startup", /guard did not load/],
+	["template", "startup", /guard did not load/],
+	["handled", "handled", /handled.*without starting/],
+	["stats-error", "stats", /stats unavailable/],
+] as const) {
+	test(`failed guard checks, handled prompts and post-task RPC failures do not replay the task: ${scenario}`, { timeout: 5000 }, async () => {
 		const events: RunnerEvent[] = [];
 		const runner = runnerFor(scenario, { onEvent: (event) => events.push(event), stallTimeoutMs: 500 });
 		const run = await runner.run(defaults, agent, "test", { retries: 2 });
@@ -264,8 +265,8 @@ test("failed guard checks, handled prompts and post-task RPC failures do not rep
 		assert.equal(run.usage.turns, phase === "stats" ? 1 : 0);
 		assert.deepEqual(runner.activeRunIds(), []);
 		assert.equal((await runner.scheduler.snapshot()).leases.length, 0);
-	}
-});
+	});
+}
 
 test("pre-aborted requests spawn no child, and missing guard fails before prompting", async () => {
 	const signal = AbortSignal.abort();
