@@ -25,7 +25,8 @@ const resultMessage = (id: string, text = "done", details?: unknown, isError = f
 });
 const peer = fileURLToPath(new URL("./fixtures/verification-peer.mjs", import.meta.url));
 const runnerFor = (scenario: string, scheduler = new Scheduler()) => new Runner({ scheduler,
-	invocation: { command: process.execPath, prefix: [peer, scenario] }, killGraceMs: 60 });
+	invocation: { command: process.execPath, prefix: [peer, scenario] },
+	killGraceMs: scenario === "cancel" ? 60 : undefined });
 
 function persisted(runId: string) {
 	const run = loadRunById(runId)!;

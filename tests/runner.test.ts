@@ -18,7 +18,8 @@ const runnerFor = (scenario: string, options: RunnerOptions = {}) =>
 			command: process.execPath,
 			prefix: [fileURLToPath(new URL("./fixtures/fake-pi.mjs", import.meta.url)), scenario],
 		},
-		killGraceMs: 60,
+		// Only peers that deliberately refuse to exit need accelerated escalation.
+		killGraceMs: scenario === "hang" || scenario === "linger" ? 60 : undefined,
 		...options,
 	});
 
@@ -61,6 +62,7 @@ test("schema retries retain each transcript and all billed usage", async () => {
 	assert.deepEqual(run.parsedOutput, { answer: 42 });
 	assert.equal(run.attempts, 2);
 	assert.equal(run.attemptHistory?.[0].status, "error");
+	assert.match(run.attemptHistory![0].stderr, /retry cleanup complete/);
 	assert.equal(run.attemptHistory?.[1].status, "ok");
 	assert.equal(run.usage.input, 30);
 	assert.ok(Math.abs(run.usage.cost - 0.3) < 1e-9);
@@ -319,7 +321,6 @@ test("resuming copies session history and charges only the new work", async () =
 const telemetryRunner = (scenario: string, options: RunnerOptions = {}) => new Runner({
 	invocation: { command: process.execPath,
 		prefix: [fileURLToPath(new URL("./fixtures/verification-peer.mjs", import.meta.url)), scenario] },
-	killGraceMs: 100,
 	...options,
 });
 

@@ -8,7 +8,7 @@ import { Scheduler } from "../src/scheduler.ts";
 const peer = fileURLToPath(new URL("./fixtures/accounting-pi.mjs", import.meta.url));
 function runnerFor(scenario: string, scheduler = new Scheduler()) {
 	return new Runner({ scheduler, invocation: { command: process.execPath, prefix: [peer, scenario] },
-		killGraceMs: 100, stallTimeoutMs: 500 });
+		killGraceMs: scenario === "cancel" ? 100 : undefined, stallTimeoutMs: 500 });
 }
 function close(actual: number, expected: number) {
 	assert.ok(Math.abs(actual - expected) < 1e-12, `expected ${expected}, received ${actual}`);

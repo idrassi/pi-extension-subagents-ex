@@ -140,6 +140,8 @@ rl.on("line", async (line) => {
 		record(assistant("recovered", 2));
 	} else if (scenario === "retry") {
 		const first = sessionFile.endsWith("-1.jsonl");
+		// Model asynchronous shutdown after stdin closes, before retrying.
+		if (first) rl.once("close", () => setTimeout(() => process.stderr.write("retry cleanup complete\n"), 150));
 		record(assistant(first ? '{"answer":"wrong type"}' : '{"answer":42}', first ? 1 : 2));
 	} else if (scenario === "nested") {
 		record({

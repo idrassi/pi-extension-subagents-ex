@@ -80,7 +80,7 @@ function registry(info: WorktreeInfo) {
 }
 function runnerFor(info: WorktreeInfo) {
 	const runner = new Runner({ scheduler: new Scheduler(),
-		invocation: { command: process.execPath, prefix: [rpc] }, killGraceMs: 100, stallTimeoutMs: 5000 });
+		invocation: { command: process.execPath, prefix: [rpc] }, stallTimeoutMs: 5000 });
 	const source = newRunRecord(`run-${randomUUID()}`, agent.name, agent.source, "source", info.path);
 	source.sessionFile = path.join(temp, `${source.id}.jsonl`);
 	fs.writeFileSync(source.sessionFile, "");
