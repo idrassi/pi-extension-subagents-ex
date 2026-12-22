@@ -1,0 +1,2 @@
+# Evaluation checks compare protected fixture files byte for byte.
+benchmarks/cases/** text=auto eol=lf
