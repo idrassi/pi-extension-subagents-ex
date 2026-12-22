@@ -734,6 +734,8 @@ test("output paging retains its validated descriptor when the pathname changes d
 		mock.method(fs, "readSync", (fd: number, ...args: any[]) => {
 			if (fd === outputFd && !replaced) {
 				replaced = true;
+				// Windows permits moving the open file, but not replacing it in place.
+				if (process.platform === "win32") fs.renameSync(output, `${output}.original`);
 				fs.renameSync(replacement, output);
 			}
 			return (readSync as any)(fd, ...args);

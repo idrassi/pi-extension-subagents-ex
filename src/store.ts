@@ -237,7 +237,8 @@ function backupLegacy(file: string): void {
 	try { complete = fs.readFileSync(backup).equals(original); }
 	catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
 	if (!complete) writeText(backup, original); // Replace partial leftovers atomically, never copy over them in place.
-	const fd = fs.openSync(backup, "r");
+	// Windows requires a writable handle for FlushFileBuffers (fsync).
+	const fd = fs.openSync(backup, process.platform === "win32" ? "r+" : "r");
 	try {
 		if (!fs.readFileSync(fd).equals(original)) throw new Error("Legacy backup verification failed");
 		fs.fsyncSync(fd);
