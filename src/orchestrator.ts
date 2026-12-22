@@ -1,6 +1,5 @@
 /** One execution path for normalized single, parallel, chain, and background plans. */
 import { randomUUID } from "node:crypto";
-import * as path from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { ExecutionPlan } from "./plan.ts";
 import { expandTask } from "./plan.ts";
@@ -9,7 +8,7 @@ import { claimWorktree, registerWorktree } from "./store.ts";
 import { aggregateUsage, toModelUsage } from "./format.ts";
 import { boundedResult, compactDetails } from "./results.ts";
 import { newRunRecord, type RunRecord, type SubagentDetails, type WorktreeInfo } from "./types.ts";
-import { createWorktree } from "./worktree.ts";
+import { chainStepCwd, createWorktree } from "./worktree.ts";
 
 export function resultFor(details: SubagentDetails): AgentToolResult<SubagentDetails> {
 	const published = compactDetails(details);
@@ -63,10 +62,7 @@ export async function executePlan(
 			const step = plan.steps[index];
 			const overrides = { ...step.overrides };
 			if (worktree) {
-				const relative = path.relative(worktree.repoRoot, overrides.cwd!);
-				if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
-					throw new Error("Chain step cwd must remain inside the isolated repository");
-				overrides.cwd = path.join(worktree.path, relative);
+				overrides.cwd = chainStepCwd(worktree, overrides.cwd!);
 				overrides.worktree = worktree;
 			}
 			const task = plan.mode === "chain" ? expandTask(step.task, details.results) : step.task;

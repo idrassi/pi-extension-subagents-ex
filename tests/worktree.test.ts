@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import { createWorktree, exportPatch, git, removeWorktree, worktreeCwd } from "../src/worktree.ts";
+import { chainStepCwd, createWorktree, exportPatch, git, removeWorktree, worktreeCwd } from "../src/worktree.ts";
 import {
 	claimWorktree,
 	listWorktreeRecords,
@@ -43,7 +43,7 @@ test("worktrees can be created from linked worktrees and preserve the working su
 	const info = await createWorktree(path.join(linked, "package"), `run-${randomUUID()}`);
 	try {
 		assert.equal(info.subdirectory, "package");
-		assert.ok(info.path.startsWith(path.join(repo, ".git", "subagents-ex")));
+		assert.equal(fs.realpathSync(path.dirname(info.path)), fs.realpathSync(path.join(repo, ".git", "subagents-ex")));
 		assert.equal(fs.readFileSync(path.join(worktreeCwd(info), "code.txt"), "utf8"), "initial\n");
 	} finally {
 		assert.equal((await removeWorktree(info, true)).ok, true);
@@ -106,15 +106,51 @@ test("worktree registry preserves concurrent entries and ownership excludes clea
 	}
 });
 
-test("parallel isolation and chain workspace metadata survive orchestration and persistence", async () => {
-	const repo = await repository();
-	const runner = new Runner({
+function worktreeRunner() {
+	return new Runner({
 		scheduler: new Scheduler(),
 		invocation: {
 			command: process.execPath,
 			prefix: [fileURLToPath(new URL("./fixtures/fake-pi.mjs", import.meta.url)), "success"],
 		},
 	});
+}
+
+test("isolated chains resolve symlinked roots without allowing cwd escapes", async () => {
+	const repo = await repository();
+	const alias = path.join(temp, randomUUID());
+	const link = (target: string, name: string) =>
+		fs.symlinkSync(target, name, process.platform === "win32" ? "junction" : "dir");
+	link(repo, alias);
+	const plan = buildPlan({
+		isolation: "worktree",
+		chain: [{ agent: "test", task: "one" }, { agent: "test", task: "two", cwd: "package" }],
+	}, [agent], { ...defaults, cwd: alias }, null);
+	const result = await executePlan(plan, worktreeRunner());
+	const info = result.details.results[0]?.worktree;
+	try {
+		assert.equal(result.details.status, "ok", JSON.stringify(result.content));
+		assert.ok(info);
+		assert.deepEqual(result.details.results.map((run) => run.cwd), [info.path, path.join(info.path, "package")]);
+		// The source tree need not have a directory created by an earlier step.
+		fs.mkdirSync(path.join(info.path, "generated"));
+		assert.equal(chainStepCwd(info, path.join(alias, "generated")), path.join(info.path, "generated"));
+		const outside = fs.mkdtempSync(path.join(temp, "outside-"));
+		link(outside, path.join(repo, "outside"));
+		link(outside, path.join(info.path, "redirected"));
+		for (const name of ["outside", "redirected", ".."])
+			assert.throws(() => chainStepCwd(info, path.join(alias, name)), /must remain inside/);
+	} finally {
+		if (info) {
+			await removeWorktree(info, true);
+			await unregisterWorktree(info.path);
+		}
+	}
+});
+
+test("parallel isolation and chain workspace metadata survive orchestration and persistence", async () => {
+	const repo = await repository();
+	const runner = worktreeRunner();
 	for (const input of [
 		{
 			isolation: "worktree" as const,

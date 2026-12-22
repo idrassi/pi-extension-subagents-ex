@@ -66,6 +66,24 @@ export function worktreeCwd(info: WorktreeInfo): string {
 	return path.join(info.path, info.subdirectory ?? "");
 }
 
+/** Map a source cwd into the shared checkout, resolving aliases on both sides. */
+export function chainStepCwd(info: WorktreeInfo, cwd: string): string {
+	// Earlier steps can create directories that exist only in the checkout.
+	// Resolve the deepest existing source ancestor, not just the lexical path.
+	let ancestor = cwd;
+	while (path.dirname(ancestor) !== ancestor && !fs.lstatSync(ancestor, { throwIfNoEntry: false }))
+		ancestor = path.dirname(ancestor);
+	const relative = (root: string, dir: string) => {
+		const subdir = path.relative(fs.realpathSync(root), fs.realpathSync(dir));
+		if (subdir === ".." || subdir.startsWith(`..${path.sep}`) || path.isAbsolute(subdir))
+			throw new Error("Chain step cwd must remain inside the isolated repository");
+		return subdir;
+	};
+	const target = path.join(info.path, relative(info.repoRoot, ancestor), path.relative(ancestor, cwd));
+	// A checkout can contain different symlinks from the original working tree.
+	return path.join(info.path, relative(info.path, target));
+}
+
 export async function exportPatch(info: WorktreeInfo, runId: string): Promise<RunArtifacts> {
 	const baseCommit = info.baseCommit ?? (await checkedGit(["merge-base", "HEAD", info.branch], info.repoRoot)).trim();
 	fs.mkdirSync(ARTIFACTS_DIR, { recursive: true, mode: 0o700 });
