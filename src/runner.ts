@@ -57,6 +57,8 @@ export interface RunnerOptions {
 	scheduler?: Scheduler;
 	invocation?: Invocation;
 	killGraceMs?: number;
+	/** Initial guard handshake, including Pi and extension initialization. */
+	startupTimeoutMs?: number;
 	/** Progress watchdog; defaults to PI_SUBAGENTS_EX_STALL_TIMEOUT_MS or ten minutes. */
 	stallTimeoutMs?: number;
 }
@@ -73,6 +75,10 @@ export class RunStop extends Error {
 		super(message);
 		this.status = status;
 	}
+}
+
+function asRunStop(error: unknown): RunStop {
+	return error instanceof RunStop ? error : new RunStop("error", error instanceof Error ? error.message : String(error));
 }
 
 function piInvocation(): Invocation {
@@ -109,6 +115,7 @@ function stopFromSignal(signal: AbortSignal): RunStop {
 export class Runner {
 	readonly scheduler: Scheduler;
 	private options: RunnerOptions;
+	private readonly startupTimeoutMs: number;
 	private readonly stallTimeoutMs: number;
 	private active = new Map<string, (message: string) => Promise<void>>();
 	private budgetWatchers = new Set<(reason: string) => void>();
@@ -146,14 +153,14 @@ export class Runner {
 	constructor(options: RunnerOptions = {}) {
 		this.options = options;
 		this.scheduler = options.scheduler ?? new Scheduler();
-		this.stallTimeoutMs =
-			numberControl(
-				options.stallTimeoutMs ?? process.env.PI_SUBAGENTS_EX_STALL_TIMEOUT_MS,
-				"PI_SUBAGENTS_EX_STALL_TIMEOUT_MS",
-				1,
-				MAX_TIMEOUT_SECONDS * 1000,
-				true,
-			) ?? 600_000;
+		this.startupTimeoutMs = numberControl(
+			options.startupTimeoutMs ?? process.env.PI_SUBAGENTS_EX_STARTUP_TIMEOUT_MS,
+			"PI_SUBAGENTS_EX_STARTUP_TIMEOUT_MS", 1, MAX_TIMEOUT_SECONDS * 1000, true,
+		) ?? 60_000;
+		this.stallTimeoutMs = numberControl(
+			options.stallTimeoutMs ?? process.env.PI_SUBAGENTS_EX_STALL_TIMEOUT_MS,
+			"PI_SUBAGENTS_EX_STALL_TIMEOUT_MS", 1, MAX_TIMEOUT_SECONDS * 1000, true,
+		) ?? 600_000;
 	}
 
 	activeRunIds(): string[] {
@@ -235,6 +242,9 @@ export class Runner {
 		try {
 			validateControls(controls);
 			validatePrompt(task);
+			if (overrides.resumeFrom && (!overrides.resumeFrom.sessionFile ||
+				!fs.statSync(overrides.resumeFrom.sessionFile, { throwIfNoEntry: false })?.isFile()))
+				throw new Error("No saved child session is available to resume. Start a new run instead.");
 			if (overrides.outputSchema) validateOutputSchema(overrides.outputSchema);
 			if (controls.timeoutSeconds !== undefined)
 				timer = setTimeout(
@@ -383,6 +393,9 @@ export class Runner {
 						evidence,
 					);
 				} finally {
+					// Pi may never create the planned session, especially on startup failure.
+					// Keep the attempt path for diagnostics but don't advertise it for resume.
+					if (!fs.existsSync(sessionFile)) delete record.sessionFile;
 					// Includes flushed usage even after SIGKILL, RPC truncation, or an early exit.
 					await accounting.recover();
 				}
@@ -404,21 +417,20 @@ export class Runner {
 						record.parsedOutput = validateOutput(getFinalOutput(attempt.messages), overrides.outputSchema);
 					} catch (err) {
 						record.status = attempt.status = "error";
-						record.errorMessage = attempt.errorMessage = String(err);
+						record.errorMessage = attempt.errorMessage = err instanceof Error ? err.message : String(err);
 					}
 				}
 				update();
-				if (record.status !== "error" || n > controls.retries || controller.signal.aborted) break;
+				// Only retry reported task failures. A failed handshake isn't a task, and
+				// a lost prompt acknowledgement or stats response is unsafe to replay.
+				if (record.status !== "error" || attempt.rpcPhase !== "complete" ||
+					n > controls.retries || controller.signal.aborted) break;
 				feedback = `\n\n[Attempt ${n} failed: ${record.errorMessage || record.stderr.slice(-2000) || "unknown error"}. Inspect existing changes before continuing; do not repeat completed side effects.]`;
 			}
 		} catch (err) {
 			const stop = controller.signal.aborted
 				? stopFromSignal(controller.signal)
-				: err instanceof RunStop
-					? err
-					: err instanceof BudgetError
-						? new RunStop("budget", err.message)
-						: new RunStop("error", err instanceof Error ? err.message : String(err));
+				: err instanceof BudgetError ? new RunStop("budget", err.message) : asRunStop(err);
 			record.status = stop.status;
 			record.errorMessage = stop.message;
 			const attempt = record.attemptHistory.at(-1);
@@ -514,6 +526,9 @@ export class Runner {
 			const invocation = this.options.invocation ?? piInvocation();
 			const priorTurns = record.usage.turns;
 			const priorCost = record.usage.cost;
+			attempt.rpcPhase = "startup";
+			const startupAt = performance.now();
+			const endStartup = () => { attempt.startupMs ??= Math.round(performance.now() - startupAt); };
 			const proc = spawn(invocation.command, [...(invocation.prefix ?? []), ...args], {
 				cwd: record.cwd,
 				shell: false,
@@ -627,6 +642,7 @@ export class Runner {
 			const stop = (reason: RunStop) => {
 				if (stopping || finished) return;
 				stopping = reason;
+				endStartup();
 				clearStallTimer();
 				signalProcess("SIGTERM");
 				armEscalation();
@@ -645,12 +661,22 @@ export class Runner {
 				new Promise((res, rej) => {
 					if (finished || stopping || leaderExited || proc.stdin.destroyed) return rej(new Error("Child is stopping"));
 					const id = String(++requestId);
+					// Pi attaches its RPC reader only after extension startup. This first
+					// request is a readiness barrier, not an ordinary command round trip.
+					const startup = type === "get_commands";
+					const timeoutMs = startup ? this.startupTimeoutMs : 15_000;
 					const timer = setTimeout(() => {
 						pending.delete(id);
-						rej(new Error(`RPC ${type} timed out`));
-					}, 15_000);
+						rej(new RunStop("timeout", startup
+							? `Subagent startup timed out after ${timeoutMs / 1000}s waiting for Pi RPC readiness (get_commands). ` +
+								`No task prompt was sent. Last RPC event: ${attempt.lastRpcEvent ?? "none"}.`
+							: `RPC ${type} timed out after ${timeoutMs / 1000}s`));
+					}, timeoutMs);
 					pending.set(id, { type, resolve: res, reject: rej, timer });
-					if (type === "prompt") this.emit("prompt_sent", record.id, attempt.number, proc.pid);
+					if (type === "prompt") {
+						attempt.rpcPhase = "prompt";
+						this.emit("prompt_sent", record.id, attempt.number, proc.pid);
+					}
 					proc.stdin.write(`${JSON.stringify({ id, type, ...payload })}\n`, (err) => {
 						if (err) {
 							clearTimeout(timer);
@@ -669,6 +695,7 @@ export class Runner {
 					return;
 				}
 				finished = true;
+				endStartup();
 				if (grace) clearTimeout(grace);
 				if (forceFinish) clearTimeout(forceFinish);
 				if (exitDrain) clearTimeout(exitDrain);
@@ -686,6 +713,8 @@ export class Runner {
 				pending.clear();
 				attempt.endedAt = Date.now();
 				attempt.exitCode = proc.exitCode ?? undefined;
+				if (!stopping && attempt.rpcPhase === "shutdown" && proc.exitCode === 0)
+					attempt.rpcPhase = "complete";
 				attempt.status =
 					stopping?.status ??
 					(settled && proc.exitCode === 0
@@ -744,7 +773,9 @@ export class Runner {
 				if (event.type === "agent_settled" && !settled && !stopping) {
 					settled = true;
 					this.active.delete(record.id);
+					attempt.rpcPhase = "stats";
 					await accounting.captureStats(statsUsage(await request("get_session_stats")));
+					attempt.rpcPhase = "shutdown";
 					proc.stdin.end();
 					armEscalation();
 				}
@@ -758,6 +789,16 @@ export class Runner {
 					stop(new RunStop("error", "Invalid JSON in child RPC stream"));
 					return;
 				}
+				if (typeof event?.type !== "string") {
+					stop(new RunStop("error", "Missing event type in child RPC stream"));
+					return;
+				}
+				// Persist just a bounded event name, never a UI prompt or response payload.
+				if (!stopping && /^[a-z_]{1,64}$/.test(event.type))
+					attempt.lastRpcEvent = event.type;
+				// Startup hooks can emit events before Pi reads get_commands. A
+				// run finished by such a hook is not settlement of our unsent task.
+				if (event.type === "agent_settled" && attempt.rpcPhase === "startup") return;
 				// Observe evidence/timing on arrival: queued accounting work must not hide a
 				// nested end or move a timing boundary past an asynchronous ledger await.
 				let evidenceChanged = false;
@@ -815,19 +856,31 @@ export class Runner {
 					if (req) {
 						clearTimeout(req.timer);
 						pending.delete(event.id);
-						if (event.success && req.type === "prompt") this.emit("prompt_accepted", record.id, attempt.number, proc.pid);
+						if (req.type === "get_commands") endStartup();
+						if (event.success && req.type === "prompt" && !stopping) {
+							// A consumed input starts no task and promises no agent_settled.
+							// Older peers omit disposition on ordinary successful prompts.
+							if (event.data?.disposition === "handled") {
+								attempt.rpcPhase = "handled";
+								req.reject(new Error("Pi handled the task prompt without starting a subagent run"));
+								return;
+							}
+							attempt.rpcPhase = "running";
+							this.emit("prompt_accepted", record.id, attempt.number, proc.pid);
+						}
 						event.success ? req.resolve(event.data) : req.reject(new Error(event.error ?? "RPC command rejected"));
 					}
 					return;
 				}
 				if (event.type === "extension_ui_request") {
-					// A child cannot authorize new project code or other interactive requests.
+					// Deny dialogs; fire-and-forget notifications expect no reply.
+					if (!proc.stdin.writable || !["select", "confirm", "input", "editor"].includes(event.method)) return;
 					proc.stdin.write(
 						`${JSON.stringify({ type: "extension_ui_response", id: event.id, confirmed: false, cancelled: true })}\n`,
 					);
 					return;
 				}
-				processing = processing.then(() => handleEvent(event)).catch((err) => stop(new RunStop("error", String(err))));
+				processing = processing.then(() => handleEvent(event)).catch((err) => stop(asRunStop(err)));
 			};
 			proc.stdout.setEncoding("utf8");
 			proc.stderr.setEncoding("utf8");
@@ -892,7 +945,9 @@ export class Runner {
 			void (async () => {
 				update(); // Persist child ownership before admitting a model request.
 				const commands = await request("get_commands");
-				if (!commands?.commands?.some((c: { name: string }) => c.name === "subagents-ex-guard"))
+				if (stopping || finished || leaderExited) return;
+				if (!Array.isArray(commands?.commands) || !commands.commands.some((c: { name: string; source?: string }) =>
+					c?.name === "subagents-ex-guard" && (c.source === undefined || c.source === "extension")))
 					throw new Error("Required child budget guard did not load");
 				watchingProgress = true;
 				noteProgress();
@@ -901,7 +956,7 @@ export class Runner {
 					this.active.set(record.id, async (message) => {
 						await request("steer", { message });
 					});
-			})().catch((err) => stop(new RunStop("error", String(err))));
+			})().catch((err) => stop(asRunStop(err)));
 		});
 	}
 }

@@ -189,6 +189,30 @@ test("generic sanitation preserves all usage fields on legacy provenance-only re
 	}
 });
 
+test("startup errors appear once in result text and TUI, including legacy error previews", () => {
+	const raw = run(0, "");
+	raw.status = "timeout";
+	raw.errorMessage = "Error: Subagent startup timed out";
+	raw.stderr = "private diagnostics";
+	for (const record of [raw, { ...raw, output: raw.errorMessage }]) {
+		const result = resultFor({ ...details([record]), status: "error" });
+		const text = (result.content[0] as { text: string }).text;
+		assert.equal(result.details.results[0].output, undefined);
+		for (const view of [text, ...[true, false].map((expanded) =>
+			renderSubagentResult(result, { expanded }, theme).render(100).join("\n"))]) {
+			assert.equal(view.match(/Subagent startup timed out/g)?.length, 1);
+			assert.doesNotMatch(view, /Error: Error:|private diagnostics/);
+		}
+	}
+});
+
+test("republishing a bounded result does not accumulate truncation notices", () => {
+	const original = resultFor(details([run(0, "x".repeat(50_000))]));
+	const text = (original.content[0] as { text: string }).text;
+	assert.match(text, /Truncated/);
+	assert.deepEqual(boundedResult(text, original.details).content, original.content);
+});
+
 test("large error strings and generic detail lists are bounded even when prose is tiny", () => {
 	const raw = run(0, "");
 	raw.status = "error";

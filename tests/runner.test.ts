@@ -175,6 +175,98 @@ test("stall timeout is configurable through the environment and rejects invalid 
 	assert.match(run.errorMessage!, /0.2s \(stall timeout\)/);
 });
 
+test("startup owns a separate deadline; the stall timer starts only after guard verification", { timeout: 6000 }, async () => {
+	const events: RunnerEvent[] = [];
+	const run = await runnerFor("slow-start", {
+		startupTimeoutMs: 3000, stallTimeoutMs: 250, onEvent: (event) => events.push(event),
+	}).run(defaults, agent, "test");
+	assert.equal(run.status, "ok", run.errorMessage);
+	const attempt = loadRunById(run.id)!.attemptHistory![0];
+	assert.equal(events.filter((e) => e.type === "settled").length, 1);
+	assert.ok(events.findIndex((e) => e.type === "settled") > events.findIndex((e) => e.type === "prompt_sent"));
+	assert.ok(attempt.startupMs! >= 350);
+	assert.equal(attempt.rpcPhase, "complete");
+	// A short readiness deadline must no longer apply while waiting for prompt acceptance.
+	const delayedAck = await runnerFor("slow-ack", { startupTimeoutMs: 700 }).run(defaults, agent, "test");
+	assert.equal(delayedAck.status, "ok", delayedAck.errorMessage);
+});
+
+test("a stuck startup times out without prompting, replaying, or publishing a nonexistent session", { timeout: 5000 }, async (t) => {
+	const key = "PI_SUBAGENTS_EX_STARTUP_TIMEOUT_MS";
+	t.after(() => { delete process.env[key]; });
+	for (const value of ["0", "-1", "0.5", "NaN", "Infinity", "2147483648"]) {
+		process.env[key] = value;
+		assert.throws(() => new Runner(), /PI_SUBAGENTS_EX_STARTUP_TIMEOUT_MS/);
+	}
+	process.env[key] = "700";
+	const events: RunnerEvent[] = [];
+	const runner = runnerFor("startup-hang", { onEvent: (e) => events.push(e), stallTimeoutMs: 50 });
+	const run = await runner.run(defaults, agent, "test", { retries: 3 });
+	assert.equal(run.status, "timeout", run.errorMessage);
+	assert.match(run.errorMessage!, /startup timed out after 0\.7s.*get_commands.*No task prompt was sent/);
+	assert.doesNotMatch(run.errorMessage!, /Error:|startup diagnostics|not a command response/);
+	assert.equal(run.attempts, 1);
+	assert.equal(run.usage.turns, 0);
+	assert.deepEqual(events.map((e) => e.type), ["queued", "admitted", "spawned", "finished"]);
+	assert.deepEqual((await runner.scheduler.snapshot()).leases, []);
+	assert.throws(() => process.kill(run.childPid!, 0), /ESRCH/);
+	const saved = loadRunById(run.id)!;
+	const attempt = saved.attemptHistory![0];
+	assert.equal(attempt.rpcPhase, "startup");
+	assert.equal(attempt.lastRpcEvent, "extension_ui_request");
+	assert.ok(attempt.startupMs! >= 650);
+	assert.ok(Buffer.byteLength(attempt.stderr) <= 32 * 1024);
+	assert.match(attempt.stderr, /startup diagnostics/);
+	assert.equal(run.sessionFile, undefined);
+	assert.equal(saved.sessionFile, undefined);
+	// A legacy record may still advertise the planned path despite startup failure.
+	for (const resumeFrom of [saved, { ...saved, sessionFile: attempt.sessionFile }]) {
+		const resumed = await runner.run(defaults, agent, "continue", { resumeFrom });
+		assert.match(resumed.errorMessage!, /No saved child session/);
+		assert.equal(resumed.attempts, 0);
+	}
+});
+
+test("cancellation and the overall deadline take priority during startup", { timeout: 5000 }, async () => {
+	for (const cancel of [false, true]) {
+		const controller = new AbortController();
+		const events: RunnerEvent[] = [];
+		const runner = runnerFor("startup-hang", { startupTimeoutMs: 3000, onEvent: (event) => {
+			events.push(event);
+			if (cancel && event.type === "spawned") controller.abort();
+		} });
+		const run = await runner.run(defaults, agent, "test", { retries: 2, timeoutSeconds: 0.3 }, undefined, controller.signal);
+		assert.equal(run.status, cancel ? "aborted" : "timeout", run.errorMessage);
+		assert.match(run.errorMessage!, cancel ? /cancelled/ : /Timed out after 0\.3s/);
+		assert.equal(run.attempts, 1);
+		assert.equal(run.attemptHistory![0].rpcPhase, "startup");
+		assert.equal(events.some((event) => event.type === "prompt_sent"), false);
+		assert.equal((await runner.scheduler.snapshot()).leases.length, 0);
+	}
+});
+
+test("failed guard checks, handled prompts and post-task RPC failures do not replay the task", { timeout: 5000 }, async () => {
+	for (const [scenario, phase, error] of [
+		["no-guard", "startup", /guard did not load/],
+		["template", "startup", /guard did not load/],
+		["handled", "handled", /handled.*without starting/],
+		["stats-error", "stats", /stats unavailable/],
+	] as const) {
+		const events: RunnerEvent[] = [];
+		const runner = runnerFor(scenario, { onEvent: (event) => events.push(event), stallTimeoutMs: 500 });
+		const run = await runner.run(defaults, agent, "test", { retries: 2 });
+		assert.equal(run.status, "error", run.errorMessage);
+		assert.match(run.errorMessage!, error);
+		assert.equal(run.attempts, 1);
+		assert.equal(run.attemptHistory![0].rpcPhase, phase);
+		assert.equal(events.some((e) => e.type === "prompt_sent"), phase !== "startup");
+		assert.equal(events.some((e) => e.type === "prompt_accepted"), phase === "stats");
+		assert.equal(run.usage.turns, phase === "stats" ? 1 : 0);
+		assert.deepEqual(runner.activeRunIds(), []);
+		assert.equal((await runner.scheduler.snapshot()).leases.length, 0);
+	}
+});
+
 test("pre-aborted requests spawn no child, and missing guard fails before prompting", async () => {
 	const signal = AbortSignal.abort();
 	const run = await runnerFor("hang").run(defaults, agent, "test", {}, undefined, signal);

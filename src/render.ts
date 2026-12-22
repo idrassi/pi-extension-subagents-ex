@@ -178,6 +178,7 @@ export function renderSubagentResult(result: any, options: { expanded: boolean }
 }
 
 function collapsedOutput(run: RunResult, theme: Theme): string {
+	if (!run.output && run.errorMessage) return theme.fg("error", `Error: ${run.errorMessage}`);
 	if (!run.output) return theme.fg("muted", run.status === "running" || run.status === "queued" ? "(running...)" : "(no output preview)");
 	const lines = run.output.split("\n");
 	const clipped = truncateToBytes(lines.slice(0, 3).join("\n"), 512);
@@ -186,7 +187,8 @@ function collapsedOutput(run: RunResult, theme: Theme): string {
 
 function renderSingle(run: RunResult, expanded: boolean, theme: Theme): any {
 	if (!expanded) {
-		const lines = [recordHeaderLine(run, theme), ...recordMetaLines(run, theme), collapsedOutput(run, theme)];
+		const lines = [recordHeaderLine(run, theme), ...recordMetaLines(run, theme)];
+		if (run.output || !run.errorMessage) lines.push(collapsedOutput(run, theme));
 		const usage = usageLine([run], undefined, theme);
 		if (usage) lines.push(usage);
 		return new Text(lines.join("\n"), 0, 0);
@@ -199,10 +201,12 @@ function renderSingle(run: RunResult, expanded: boolean, theme: Theme): any {
 		container.addChild(new Text(theme.fg("muted", "─── Task preview ───"), 0, 0));
 		container.addChild(new Text(theme.fg("dim", run.task), 0, 0));
 	}
-	container.addChild(new Spacer(1));
-	container.addChild(new Text(theme.fg("muted", "─── Output preview ───"), 0, 0));
-	if (run.output) container.addChild(new Markdown(run.output.trim(), 0, 0, getMarkdownTheme()));
-	else container.addChild(new Text(theme.fg("muted", "(no output preview)"), 0, 0));
+	if (run.output || !run.errorMessage) {
+		container.addChild(new Spacer(1));
+		container.addChild(new Text(theme.fg("muted", "─── Output preview ───"), 0, 0));
+		if (run.output) container.addChild(new Markdown(run.output.trim(), 0, 0, getMarkdownTheme()));
+		else container.addChild(new Text(theme.fg("muted", "(no output preview)"), 0, 0));
+	}
 	for (const line of artifactLines(run, theme)) container.addChild(new Text(line, 0, 0));
 	const usage = usageLine([run], undefined, theme);
 	if (usage) container.addChild(new Text(usage, 0, 0));

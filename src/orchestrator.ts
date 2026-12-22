@@ -22,7 +22,9 @@ export function resultFor(details: SubagentDetails): AgentToolResult<SubagentDet
 			...(run.sessionFile ? [`session: ${run.sessionFile}`] : []),
 			...(run.cwd ? [`cwd: ${run.cwd}`] : []),
 		];
-		return `### ${run.agent}: ${run.status}\n${run.output ?? "(no output preview)"}${run.errorMessage && run.status !== "ok" ? `\nError: ${run.errorMessage}` : ""}\n\n${refs.join("\n")}`;
+		const body = [run.output, run.status !== "ok" && run.errorMessage ? `Error: ${run.errorMessage}` : undefined]
+			.filter(Boolean).join("\n");
+		return `### ${run.agent}: ${run.status}\n${body || "(no output preview)"}\n\n${refs.join("\n")}`;
 	});
 	return boundedResult(
 		`${published.mode}: ${published.status ?? "running"}${published.errorMessage ? ` — ${published.errorMessage}` : ""}\n\n${outputs.join("\n\n")}\n\nFull output: subagent_run_output with a run ID; previews are not output contracts.`,
@@ -92,7 +94,7 @@ export async function executePlan(
 				} catch (err) {
 					const r = details.results[index];
 					r.status = signal?.aborted ? "aborted" : "error";
-					r.errorMessage = String(err);
+					r.errorMessage = err instanceof Error ? err.message : String(err);
 					r.endedAt = Date.now();
 					return r;
 				}

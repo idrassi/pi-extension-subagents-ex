@@ -82,6 +82,8 @@ function runnerFor(info: WorktreeInfo) {
 	const runner = new Runner({ scheduler: new Scheduler(),
 		invocation: { command: process.execPath, prefix: [rpc] }, killGraceMs: 100, stallTimeoutMs: 5000 });
 	const source = newRunRecord(`run-${randomUUID()}`, agent.name, agent.source, "source", info.path);
+	source.sessionFile = path.join(temp, `${source.id}.jsonl`);
+	fs.writeFileSync(source.sessionFile, "");
 	return { runner, start: (signal?: AbortSignal) => runner.run({ ...defaults, cwd: info.path }, agent, "offline fault test",
 		{ worktree: info, resumeFrom: source }, undefined, signal) };
 }

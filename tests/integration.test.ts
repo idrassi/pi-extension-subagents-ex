@@ -63,6 +63,20 @@ test(
 	},
 );
 
+test("real pi waits for a slow extension beyond the ordinary 15s RPC deadline", { timeout: 40000 }, async () => {
+	const slow = path.join(temp, "slow-start.ts");
+	fs.writeFileSync(slow, "export default async function () { await new Promise(resolve => setTimeout(resolve, 15250)); }");
+	const before = calls();
+	const runner = runnerFor(undefined, {
+		invocation: { command: process.execPath, prefix: [cli, "--extension", provider, "--extension", slow] },
+		stallTimeoutMs: 2000,
+	});
+	const run = await runner.run(defaults, worker, "complete the fixture", { timeoutSeconds: 35 });
+	assert.equal(run.status, "ok", `${run.errorMessage}\n${run.stderr}`);
+	assert.ok(run.attemptHistory![0].startupMs! > 15_000);
+	assert.equal(calls() - before, 1);
+});
+
 test("real pi resumes a truncated session tail without mutating the source or rebilling history", { timeout: 20000 }, async () => {
 	const runner = runnerFor();
 	const original = await runner.run(defaults, worker, "original", { timeoutSeconds: 10 });

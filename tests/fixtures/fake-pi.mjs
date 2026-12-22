@@ -43,9 +43,23 @@ if (scenario === "hang") process.on("SIGTERM", () => {});
 const rl = createInterface({ input: process.stdin });
 rl.on("line", async (line) => {
 	const req = JSON.parse(line);
-	if (req.type === "get_commands")
-		return response(req, { commands: scenario === "no-guard" ? [] : [{ name: "subagents-ex-guard" }] });
+	if (req.type === "get_commands") {
+		if (scenario === "startup-hang") {
+			process.stderr.write("x".repeat(40_000) + "startup diagnostics\n");
+			send({ type: "extension_ui_request", method: "notify", id: "status", message: "not a command response" });
+			return;
+		}
+		if (scenario === "slow-start") {
+			// A session_start hook may run work before the reader handles our command.
+			settle();
+			await new Promise((r) => setTimeout(r, 400));
+		}
+		const guard = { name: "subagents-ex-guard", source: scenario === "template" ? "prompt" : "extension" };
+		return response(req, { commands: scenario === "no-guard" ? [] : [guard] });
+	}
 	if (req.type === "get_session_stats") {
+		if (scenario === "stats-error")
+			return send({ type: "response", id: req.id, command: req.type, success: false, error: "stats unavailable" });
 		const totals = { tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, cost: 0 };
 		for (const msg of messages) {
 			for (const key of Object.keys(totals.tokens)) totals.tokens[key] += msg.usage?.[key] ?? 0;
@@ -64,6 +78,8 @@ rl.on("line", async (line) => {
 	}
 	if (req.type !== "prompt") return;
 	prompt = req.message;
+	if (scenario === "handled") return response(req, { disposition: "handled" });
+	if (scenario === "slow-ack") await new Promise((r) => setTimeout(r, 900));
 	response(req);
 	if (scenario === "linger") setInterval(() => {}, 1000);
 	if (scenario === "hang") {

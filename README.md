@@ -2,7 +2,7 @@
 
 A pi extension based on the [official subagent example](https://github.com/earendil-works/pi/tree/main/packages/coding-agent/examples/extensions/subagent). It adds background task management, shared agent-tree budgets, worktree patch handoffs, validated output contracts, steering, resumable sessions, and durable run history.
 
-Requires **Node.js 22.19+ and pi 0.86.0 or later**. Production entrypoints are checked against pi 0.86.0; the full development suite targets pi **0.99.1 and 1.5.0** (see compatibility notes below). Each worker runs in a separate pi RPC process. Worktrees separate checkouts; they are not an operating-system sandbox.
+Requires **Node.js 22.19+ and pi 0.86.0 or later**. Production entrypoints are checked against pi 0.86.0; the full development suite targets pi **0.99.1, 1.5.0 and 1.11.0** (see compatibility notes below). Each worker runs in a separate pi RPC process. Worktrees separate checkouts; they are not an operating-system sandbox.
 
 ## Install
 
@@ -73,11 +73,11 @@ npm run eval -- --check-fixtures
 npm run measure -- --repeats 3 --fanout 4
 ```
 
-Tests use temporary repositories and deterministic subprocesses, including a local provider running through the real pi CLI. These commands make no paid provider requests. The measurement command creates a private temporary configuration, never copies credentials, and reports startup/first-token/queue/delivery timings, active/parked RSS, event-loop delay, sampled I/O, and accounting/resource invariants. See [benchmark methodology](benchmarks/README.md) for definitions and limitations; synthetic reported costs are not provider bills.
+Tests use temporary repositories and deterministic subprocesses, including a local provider running through the real pi CLI. `npm test` limits file-level concurrency to two so competing subprocesses don't starve the timing tests. These commands make no paid provider requests. The measurement command creates a private temporary configuration, never copies credentials, and reports startup/first-token/queue/delivery timings, active/parked RSS, event-loop delay, sampled I/O, and accounting/resource invariants. See [benchmark methodology](benchmarks/README.md) for definitions and limitations; synthetic reported costs are not provider bills.
 
 ### Compatibility verification
 
-Local Linux verification covers Node **24.14.0** with pi **0.99.1/1.5.0**, and Node **22.19.0** with pi **0.99.1**. At the advertised pi **0.86.0** floor, production-source typechecking (`npm run check:production`) and a selected runtime smoke suite also pass on Node 22.19.0. The full development suite does **not** pass against that SDK: some fixtures deliberately exercise newer `executeTool`/`agent_before_settle` APIs. This distinction is not a claim of exhaustive minimum-version compatibility.
+Local Linux verification covers Node **24.20.0** with pi **0.99.1/1.5.0/1.11.0**, and Node **22.19.0** with pi **0.99.1**. At the advertised pi **0.86.0** floor, production-source typechecking (`npm run check:production`) and a selected runtime smoke suite also pass on Node 22.19.0. The full development suite does **not** pass against that SDK: some fixtures deliberately exercise newer `executeTool`/`agent_before_settle` APIs. This distinction is not a claim of exhaustive minimum-version compatibility.
 
 `.github/workflows/checks.yml` defines a minimum-version smoke job and full-suite jobs for selected Linux/macOS/Windows, Node, and pi combinations. Those workflow definitions are not evidence of completed CI or non-Linux validation. POSIX-only fault/process-group tests remain platform-conditional.
 
@@ -117,7 +117,7 @@ Parallel calls accept 1–32 tasks and use the shared worker pool; chains accept
 | `cwd` | Top-level path is relative to the dispatcher; per-item paths are relative to that base. A single call resolves its path once. |
 | `timeout` | Optional positive seconds for each run, including queueing and retries; no total deadline by default. Cancellation uses SIGTERM, then SIGKILL after a 5-second grace period. Artifact export and cleanup can add time after the deadline. |
 | `maxTurns` | Optional positive integer; total assistant turns allowed across attempts, unlimited by default. The child guard checks before starting another turn. |
-| `retries` | Integer 0–3; retries errors, including invalid final JSON. Does not retry cancellation, timeouts, or exhausted budgets. Earlier attempts and usage are retained. |
+| `retries` | Integer 0–3; retries task errors and invalid final JSON after a complete RPC exchange. Does not replay startup or transport failures, prompts consumed by an extension, cancellations, timeouts, or exhausted budgets. Earlier attempts and usage are retained. |
 | `maxCost` | Positive USD ceiling for observed run cost across attempts, including reported nested usage. Requests already in flight can overshoot. |
 | `isolation` | `none` or `worktree`. Single: one checkout. Parallel: one per task, with per-task overrides. Chain: one shared checkout, specified only at the top level. |
 | `outputFormat` | `text` or `json`. JSON must be one complete value, without prose or fences. Applies to the final chain step. |
@@ -137,6 +137,10 @@ All bundled agents inherit the parent session's model and thinking level by defa
 ```
 
 Top-level timeout, turn, cost, and retry options are defaults **per run**, not one aggregate limit for the whole parallel call or chain. The shared tree limits below bound aggregate work. Retries start a fresh child context with failure feedback in the same checkout; they are not a rollback and may repeat side effects. Use `resume` to deliberately continue an existing conversation.
+
+**Startup:** Each attempt waits up to **60 seconds** for pi to initialize and answer `get_commands`. This includes extension and provider startup, but not scheduler queueing. The worker must report the budget guard before any task prompt is sent. Set `PI_SUBAGENTS_EX_STARTUP_TIMEOUT_MS` before launching the parent to change this limit. A shorter overall `timeout` still takes precedence. Subsequent RPC commands have a separate 15-second response deadline; this is not a limit on model execution.
+
+If startup times out, check extensions that perform network requests or wait for interactive input during initialization. Where the model and tools do not require other extensions, an agent can set `extensions: false` to load only the explicit guard. A failed startup may leave no child session: start a new run rather than resuming a missing file.
 
 Bundled agents have no turn cap or total runtime deadline. A progress watchdog stops a child after **10 minutes without model or tool progress**, returning `timeout` with a stall reason. It starts when the child is prompted, so time in the admission queue does not count. Model streaming (including thinking), message boundaries, and tool execution updates reset it; stderr and unrelated RPC responses do not. Parents waiting in `subagent` or `subagent_task_output` rely on their descendants' watchdogs and restart their own watchdog after the tool returns. Waiting for a managed model-request permit also pauses stall detection. An explicit `timeout` still bounds the entire run, including those waits. Set `PI_SUBAGENTS_EX_STALL_TIMEOUT_MS` to adjust the idle window, including for tools that legitimately run silently for longer than ten minutes.
 
@@ -201,6 +205,7 @@ Set these variables before starting the parent session:
 | `PI_SUBAGENTS_EX_MAX_RUNS` | unset | Optional 1–10,000 admitted runs, including resumed runs; queued requests consume an admission |
 | `PI_SUBAGENTS_EX_MAX_TOTAL_TURNS` | unset | Optional 1–100,000 child assistant turns |
 | `PI_SUBAGENTS_EX_MAX_COST` | unset | Positive observed USD ceiling for the tree |
+| `PI_SUBAGENTS_EX_STARTUP_TIMEOUT_MS` | 60000 | 1–2,147,483,000 milliseconds for each child’s initial RPC handshake; not stored in the tree ledger |
 | `PI_SUBAGENTS_EX_STALL_TIMEOUT_MS` | 600000 | 1–2,147,483,000 milliseconds without model or tool progress per child; read from the environment, not stored in the tree ledger |
 
 With no overrides, run and turn totals are tracked without a cumulative ceiling. These defaults follow Claude Code's documented [20-subagent concurrency and unlimited session spawn count](https://code.claude.com/docs/en/sub-agents#concurrent-subagent-limit) and [10-minute progress watchdog](https://code.claude.com/docs/en/env-vars). This extension queues work above its active-worker limit and accepts up to 32 tasks per parallel call.
@@ -286,7 +291,7 @@ New saves use **v3 append-only journals with small atomic checkpoints**. Existin
 
 Pruning normally retains the newest **200 settled v3 records**, coordinating checkpoint, journal, task, and output deletion. Active/busy records are skipped; legacy snapshots and migration backups are preserved, so 200 is not a hard directory/file-count bound. Sessions, artifacts, task snapshots, budget ledgers, and crash-orphaned files remain until manually removed. They can contain source and tool output; plan retention and back up complete run file sets rather than individual checkpoint JSON files.
 
-Run writes order file fsyncs, dependency publication, and atomic checkpoint rename; Linux directory-fsync failures fail the operation. Platforms without directory-sync support fall back to atomic-rename/process-crash safety, not guaranteed power-loss durability. Actual power-failure recovery has not been tested. Stderr remains capped at 32 KB per attempt. No promise is made to recover bytes a child never flushed before forced termination.
+Run writes order file fsyncs, dependency publication, and atomic checkpoint rename; Linux directory-fsync failures fail the operation. Platforms without directory-sync support fall back to atomic-rename/process-crash safety, not guaranteed power-loss durability. Actual power-failure recovery has not been tested. Saved attempts include `startupMs` (spawn to handshake response or early failure), `rpcPhase` (last phase reached) and `lastRpcEvent` (event type only, if received). Stderr remains capped at 32 KiB per attempt. No promise is made to recover bytes a child never flushed before forced termination.
 
 ## Design and evaluation
 

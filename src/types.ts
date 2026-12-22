@@ -91,6 +91,11 @@ export interface AttemptRecord {
 	exitCode?: number;
 	stopReason?: string;
 	errorMessage?: string;
+	/** Last phase reached. A completed RPC exchange may still report a failed task. */
+	rpcPhase?: "startup" | "prompt" | "running" | "handled" | "stats" | "shutdown" | "complete";
+	/** Spawn to the guard handshake response or early failure, not including cleanup. */
+	startupMs?: number;
+	lastRpcEvent?: string;
 	diagnostics: string[];
 	messages: Message[];
 	stderr: string;

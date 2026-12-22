@@ -21,7 +21,8 @@ test("release archive runs a bundled agent without the checkout or local pi SDK 
 		[...(npmCli ? [npmCli] : []), "pack", "--ignore-scripts", "--offline", "--json", "--pack-destination", temp],
 		{ cwd: root, timeout: 15000, maxBuffer: 4_000_000 },
 	);
-	const [pack] = JSON.parse(packOutput) as { filename: string; files: { path: string }[] }[];
+	// npm 12 keys the pack report by package name; older versions return an array.
+	const [pack] = Object.values<{ filename: string; files: { path: string }[] }>(JSON.parse(packOutput));
 	assert.ok(pack.files.every((file) => !/^(tests|benchmarks|scripts|\.github|\.git)\//.test(file.path)));
 	assert.ok(pack.files.every((file) => !/^node_modules\/(@earendil-works|typescript|@types)\//.test(file.path)));
 

@@ -35,9 +35,10 @@ function preview(text: string, maxBytes: number, maxLines: number, forceNotice =
 		return value.slice(0, end);
 	};
 	const head = linePrefix(text, maxLines);
-	if (!forceNotice && head === text && Buffer.byteLength(text, "utf8") <= maxBytes)
-		return { text, truncated: false };
 	const fullNotice = `\n\n${RESULT_TRUNCATION_NOTICE}`;
+	// Background collection and tool_result can republish an already bounded result.
+	if (head === text && Buffer.byteLength(text, "utf8") <= maxBytes && (!forceNotice || text.endsWith(fullNotice)))
+		return { text, truncated: forceNotice };
 	const suffix = Buffer.byteLength(fullNotice) <= maxBytes ? fullNotice : "\n[Truncated]";
 	// Text results reserve the full notice; tiny metadata labels use the short one.
 	const prefix = truncateToBytes(linePrefix(text, Math.max(1, maxLines - 2)), Math.max(0, maxBytes - Buffer.byteLength(suffix))).text;
@@ -75,7 +76,7 @@ function outputOf(record: RunRecord | RunResult): { text: string; bytes: number;
 	}
 	// JSON is already validated by the runner. Do not copy/stringify parsedOutput:
 	// it can duplicate a huge document, or contain legacy recursive tool details.
-	if (!text && record.status !== "ok") text = record.errorMessage || raw.stderr || "";
+	if (!text && record.status !== "ok" && !record.errorMessage) text = raw.stderr || "";
 	return { text, bytes: Buffer.byteLength(text), truncated: false };
 }
 
@@ -109,7 +110,7 @@ export function compactRun(record: RunRecord | RunResult): RunResult {
 		if (record[key] !== undefined) result[key] = record[key];
 	for (const key of ["task", "model", "stopReason", "errorMessage"] as const) {
 		const value = label(record[key]);
-		if (value !== undefined) result[key] = value;
+		if (value !== undefined) result[key] = key === "errorMessage" ? value.replace(/^(?:Error: )+/, "") : value;
 	}
 	for (const key of ["cwd", "sessionFile"] as const) {
 		const value = ref(record[key]);
@@ -154,7 +155,8 @@ export function compactRun(record: RunRecord | RunResult): RunResult {
 		result.artifacts = artifacts;
 	}
 	const output = outputOf(record);
-	if (output.text || output.bytes || output.truncated) {
+	// Legacy DTOs can carry the same error in both the preview and metadata.
+	if ((output.text || output.bytes || output.truncated) && output.text !== record.errorMessage) {
 		const clipped = preview(output.text, MAX_RUN_OUTPUT_BYTES, MAX_RUN_OUTPUT_LINES);
 		if (output.text) result.output = clipped.text;
 		result.outputBytes = output.bytes;
