@@ -29,7 +29,9 @@ test("release archive runs a bundled agent without the checkout or local pi SDK 
 	const agentDir = path.join(temp, "standalone-agent");
 	const extensionDir = path.join(agentDir, "extensions", "subagents-ex");
 	fs.mkdirSync(extensionDir, { recursive: true });
-	await exec("tar", ["-xzf", path.join(temp, pack.filename), "-C", extensionDir, "--strip-components=1"]);
+	// Git Bash's tar interprets a drive letter in the archive name as a remote host.
+	const archive = path.relative(extensionDir, path.join(temp, pack.filename)).split(path.sep).join("/");
+	await exec("tar", ["-xzf", archive, "--strip-components=1"], { cwd: extensionDir });
 	assert.ok(fs.existsSync(path.join(extensionDir, "prompts", "implement.md")));
 	assert.ok(fs.existsSync(path.join(extensionDir, "node_modules", "ajv", "package.json")));
 	assert.ok(fs.existsSync(path.join(extensionDir, "node_modules", "proper-lockfile", "package.json")));
