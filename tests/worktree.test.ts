@@ -30,6 +30,8 @@ async function repository() {
 	await checked(["init", "--initial-branch=main"], dir);
 	await checked(["config", "user.name", "Fixture"], dir);
 	await checked(["config", "user.email", "fixture@example.invalid"], dir);
+	// The checkout and patch assertions compare bytes, even with core.autocrlf.
+	fs.writeFileSync(path.join(dir, ".gitattributes"), "*.txt text eol=lf\n");
 	fs.writeFileSync(path.join(dir, "package", "code.txt"), "initial\n");
 	await checked(["add", "."], dir);
 	await checked(["commit", "-m", "initial"], dir);
