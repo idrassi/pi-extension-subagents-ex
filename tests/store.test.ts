@@ -747,6 +747,34 @@ test("output paging retains its validated descriptor when the pathname changes d
 	assert.equal(fs.readFileSync(output, "utf8"), "uncommitted B", "readers must not publish repairs");
 });
 
+test("directory sync stops at the existing parent when recursive mkdir returns a path alias", () => {
+	const run = record();
+	const { mkdirSync, openSync } = fs;
+	const opened: string[] = [];
+	let boundary: string | undefined;
+	const mocks = [
+		mock.method(fs, "mkdirSync", (file: any, options: any) => {
+			const created = mkdirSync(file, options);
+			if (!created || file !== RUNS_DIR) return created;
+			boundary = path.dirname(fs.realpathSync.native(created));
+			return `${path.dirname(created)}${path.sep}.${path.sep}${path.basename(created)}`;
+		}),
+		mock.method(fs, "openSync", (file: any, ...args: any[]) => {
+			if (boundary && fs.statSync(file, { throwIfNoEntry: false })?.isDirectory()) {
+				const dir = fs.realpathSync.native(file);
+				assert.notEqual(dir, path.dirname(boundary), "sync walked past the existing parent");
+				opened.push(dir);
+			}
+			return (openSync as any)(file, ...args);
+		}),
+	];
+	syncBuiltinESMExports();
+	try { saveRun(run); }
+	finally { for (const m of mocks) m.mock.restore(); syncBuiltinESMExports(); }
+	assert.ok(boundary && opened.includes(boundary));
+	assert.equal(loadRunById(run.id)?.id, run.id);
+});
+
 test("checkpoint/dependency publication fsyncs files and directories, and unpublishes output before deletion", () => {
 	const run = record();
 	run.messages = [assistant("durable output")];

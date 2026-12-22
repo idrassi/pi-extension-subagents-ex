@@ -199,9 +199,12 @@ function ensureDirectory(directory: string): void {
 	const created = fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
 	if (created === undefined) return;
 	// Persist newly created ancestors too, including the entry for RUNS_DIR itself.
-	for (let current = directory;; current = path.dirname(current)) {
+	// Recursive mkdir can return a namespaced path on Windows. Compare the
+	// same physical spelling and never iterate past a filesystem root.
+	const boundary = path.dirname(fs.realpathSync.native(created));
+	for (let current = fs.realpathSync.native(directory);; current = path.dirname(current)) {
 		syncDirectory(current);
-		if (current === path.dirname(created)) break;
+		if (current === boundary || current === path.dirname(current)) break;
 	}
 }
 /** Synchronous to preserve saveRun's API. Pruning never waits on another writer. */
