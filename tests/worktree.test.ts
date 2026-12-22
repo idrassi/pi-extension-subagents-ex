@@ -45,7 +45,7 @@ test("worktrees can be created from linked worktrees and preserve the working su
 	const info = await createWorktree(path.join(linked, "package"), `run-${randomUUID()}`);
 	try {
 		assert.equal(info.subdirectory, "package");
-		assert.equal(fs.realpathSync(path.dirname(info.path)), fs.realpathSync(path.join(repo, ".git", "subagents-ex")));
+		assert.equal(fs.realpathSync.native(path.dirname(info.path)), fs.realpathSync.native(path.join(repo, ".git", "subagents-ex")));
 		assert.equal(fs.readFileSync(path.join(worktreeCwd(info), "code.txt"), "utf8"), "initial\n");
 	} finally {
 		assert.equal((await removeWorktree(info, true)).ok, true);

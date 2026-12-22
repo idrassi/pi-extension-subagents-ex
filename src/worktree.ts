@@ -43,7 +43,8 @@ export async function createWorktree(cwd: string, runId: string): Promise<Worktr
 	if (!repoRoot) throw new Error(`Not inside a git repository: ${cwd}`);
 	const commonDir = (await checkedGit(["rev-parse", "--path-format=absolute", "--git-common-dir"], repoRoot)).trim();
 	const baseCommit = (await checkedGit(["rev-parse", "HEAD"], repoRoot)).trim();
-	const subdirectory = path.relative(fs.realpathSync(repoRoot), fs.realpathSync(cwd));
+	// Git reports long Windows names even when cwd uses an 8.3 alias.
+	const subdirectory = path.relative(fs.realpathSync.native(repoRoot), fs.realpathSync.native(cwd));
 	if (
 		subdirectory &&
 		(
@@ -74,7 +75,7 @@ export function chainStepCwd(info: WorktreeInfo, cwd: string): string {
 	while (path.dirname(ancestor) !== ancestor && !fs.lstatSync(ancestor, { throwIfNoEntry: false }))
 		ancestor = path.dirname(ancestor);
 	const relative = (root: string, dir: string) => {
-		const subdir = path.relative(fs.realpathSync(root), fs.realpathSync(dir));
+		const subdir = path.relative(fs.realpathSync.native(root), fs.realpathSync.native(dir));
 		if (subdir === ".." || subdir.startsWith(`..${path.sep}`) || path.isAbsolute(subdir))
 			throw new Error("Chain step cwd must remain inside the isolated repository");
 		return subdir;
