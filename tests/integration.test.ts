@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 import { Runner, type RunnerOptions } from "../src/runner.ts";
 import { Scheduler } from "../src/scheduler.ts";
 import { getFinalOutput } from "../src/format.ts";
@@ -237,26 +238,55 @@ test("real request cap holds through streamed responses and excludes request que
 	} finally { delete process.env.SUBAGENTS_TEST_REQUEST_LOG; }
 });
 
-test("cancellation removes a real model-request waiter without starting its provider", { timeout: 15000 }, async () => {
+test("cancellation removes a real model-request waiter without starting its provider", { timeout: 30000 }, async () => {
 	const log = path.join(temp, "request-cancel.jsonl");
+	const gate = path.join(temp, "release-stream");
 	process.env.SUBAGENTS_TEST_REQUEST_LOG = log;
+	process.env.SUBAGENTS_TEST_STREAM_GATE = gate;
 	const scheduler = new Scheduler(undefined, { concurrency: 2, maxRequests: 1 });
-	const runner = runnerFor(scheduler, { stallTimeoutMs: 500 });
+	const runner = runnerFor(scheduler, { stallTimeoutMs: 5000 });
+	const holder = new AbortController();
+	const waiter = new AbortController();
+	const pending: Promise<unknown>[] = [];
 	try {
-		const first = runner.run(defaults, worker, "STREAM_PROGRESS_LONG", { timeoutSeconds: 10 });
-		for (let i = 0; i < 200 && !fs.existsSync(log); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+		// Keep a real stream open until the other worker has queued and exited.
+		// Startup time is not evidence that the worker reached request admission.
+		const first = runner.run(defaults, worker, "STREAM_PROGRESS", { timeoutSeconds: 20 }, undefined, holder.signal);
+		pending.push(first);
+		for (let i = 0; i < 300 && !fs.existsSync(log); i++) await delay(20);
 		assert.ok(fs.existsSync(log), "first request did not start");
-		const second = runner.run(defaults, worker, "queued request", { timeoutSeconds: 0.8 });
-		const [completed, cancelled] = await Promise.all([first, second]);
+		let waiterId = "";
+		const second = runner.run(defaults, worker, "queued request", { timeoutSeconds: 12 }, undefined, waiter.signal,
+			(run) => { waiterId = run.id; });
+		pending.push(second);
+		await waitForRequestQueue(scheduler, waiterId);
+		waiter.abort();
+		const cancelled = await second;
+		assert.equal(cancelled.status, "aborted", `${cancelled.errorMessage}\n${cancelled.stderr}`);
+		assert.deepEqual((await scheduler.snapshot()).requests.map((r) => r.active), [true]);
+		fs.writeFileSync(gate, "");
+		const completed = await first;
 		assert.equal(completed.status, "ok", `${completed.errorMessage}\n${completed.stderr}`);
-		assert.equal(cancelled.status, "timeout", `${cancelled.errorMessage}\n${cancelled.stderr}`);
-		assert.match(fs.readFileSync(cancelled.sessionFile!, "utf8"), /subagents-ex-request-wait/);
 		const events = fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 		assert.equal(events.filter((event) => event.phase === "start").length, 1);
 		assert.deepEqual((await scheduler.snapshot()).requests, []);
 		assert.deepEqual((await scheduler.snapshot()).leases, []);
-	} finally { delete process.env.SUBAGENTS_TEST_REQUEST_LOG; }
+	} finally {
+		waiter.abort();
+		holder.abort();
+		await Promise.allSettled(pending);
+		delete process.env.SUBAGENTS_TEST_STREAM_GATE;
+		delete process.env.SUBAGENTS_TEST_REQUEST_LOG;
+	}
 });
+
+async function waitForRequestQueue(scheduler: Scheduler, leaseId: string) {
+	for (let i = 0; i < 300; i++) {
+		if ((await scheduler.snapshot()).requests.some((r) => r.leaseId === leaseId && !r.active)) return;
+		await delay(20);
+	}
+	assert.fail(`No queued request for ${leaseId}`);
+}
 
 test("actual automatic compaction shares request permits with streamed assistant responses", { timeout: 20000 }, async () => {
 	const settingsFile = path.join(process.env.PI_CODING_AGENT_DIR!, "settings.json");
@@ -292,10 +322,12 @@ test("actual automatic compaction shares request permits with streamed assistant
 	} finally { controller.abort(); await Promise.allSettled(pending); fs.writeFileSync(settingsFile, settings); delete process.env.SUBAGENTS_TEST_REQUEST_LOG; }
 });
 
-test("cancelling a queued native compaction does not start an unadmitted summarizer", { timeout: 20000 }, async () => {
+test("cancelling a queued native compaction does not start an unadmitted summarizer", { timeout: 30000 }, async () => {
 	const settingsFile = path.join(process.env.PI_CODING_AGENT_DIR!, "settings.json");
 	const settings = fs.readFileSync(settingsFile);
 	const log = path.join(temp, "native-request-cancel.jsonl");
+	const nativeGate = path.join(temp, "release-native-assistant");
+	const streamedGate = path.join(temp, "release-competing-assistant");
 	process.env.SUBAGENTS_TEST_REQUEST_LOG = log;
 	fs.writeFileSync(settingsFile, JSON.stringify({ retry: { enabled: false }, packages: [],
 		compaction: { enabled: true, reserveTokens: 1024, keepRecentTokens: 1 } }));
@@ -303,31 +335,41 @@ test("cancelling a queued native compaction does not start an unadmitted summari
 	const scheduler = new Scheduler(undefined, { concurrency: 2, maxRequests: 1 });
 	const runner = runnerFor(scheduler, { stallTimeoutMs: 5000 });
 	const controller = new AbortController();
+	const other = new AbortController();
 	const pending: Promise<unknown>[] = [];
-	let nativeId = "";
+	let nativeId = "", streamedId = "";
 	try {
-		const native = runner.run(defaults, { ...worker, model: "subagents-test/fixture-compact" }, "STREAM_PROGRESS", { timeoutSeconds: 12 }, undefined, controller.signal,
+		process.env.SUBAGENTS_TEST_STREAM_GATE = nativeGate;
+		const native = runner.run(defaults, { ...worker, model: "subagents-test/fixture-compact" }, "STREAM_PROGRESS", { timeoutSeconds: 22 }, undefined, controller.signal,
 			(run) => { nativeId = run.id; });
 		pending.push(native);
-		for (let i = 0; i < 100 && !events().length; i++) await new Promise((resolve) => setTimeout(resolve, 30));
-		assert.ok(events().length);
-		const streamed = runner.run(defaults, worker, "STREAM_PROGRESS_LONG", { timeoutSeconds: 12 });
+		for (let i = 0; i < 300 && !fs.existsSync(log); i++) await delay(20);
+		assert.ok(fs.existsSync(log), "native assistant did not start");
+		// Let the first assistant finish only after the competing request is
+		// ahead of its automatic compaction in the admission queue.
+		process.env.SUBAGENTS_TEST_STREAM_GATE = streamedGate;
+		const streamed = runner.run(defaults, worker, "STREAM_PROGRESS", { timeoutSeconds: 20 }, undefined, other.signal,
+			(run) => { streamedId = run.id; });
 		pending.push(streamed);
-		let waiting = false;
-		for (let i = 0; i < 160; i++) {
-			waiting = (await scheduler.snapshot()).requests.some((request) => request.leaseId === nativeId && !request.active);
-			if (waiting) break;
-			await new Promise((resolve) => setTimeout(resolve, 30));
-		}
-		assert.equal(waiting, true, "native summarization must wait behind the already-queued assistant");
+		await waitForRequestQueue(scheduler, streamedId);
+		fs.writeFileSync(nativeGate, "");
+		await waitForRequestQueue(scheduler, nativeId);
 		controller.abort();
-		const [cancelled, completed] = await Promise.all([native, streamed]);
+		const cancelled = await native;
+		fs.writeFileSync(streamedGate, "");
+		const completed = await streamed;
 		assert.equal(cancelled.status, "aborted", `${cancelled.errorMessage}\n${cancelled.stderr}`);
 		assert.equal(completed.status, "ok", `${completed.errorMessage}\n${completed.stderr}`);
 		assert.equal(events().filter((event) => event.kind === "summary").length, 0);
 		assert.deepEqual((await scheduler.snapshot()).requests, []);
 		assert.deepEqual((await scheduler.snapshot()).leases, []);
-	} finally { controller.abort(); await Promise.allSettled(pending); fs.writeFileSync(settingsFile, settings); delete process.env.SUBAGENTS_TEST_REQUEST_LOG; }
+	} finally {
+		controller.abort(); other.abort();
+		await Promise.allSettled(pending);
+		fs.writeFileSync(settingsFile, settings);
+		delete process.env.SUBAGENTS_TEST_STREAM_GATE;
+		delete process.env.SUBAGENTS_TEST_REQUEST_LOG;
+	}
 });
 
 test("actual native summary failure and in-flight abort release request admission", { timeout: 25000 }, async (t) => {

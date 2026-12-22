@@ -7,7 +7,6 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import childGuard from "../../src/child-guard.ts";
 
 type Handler = (event: any, ctx: any) => unknown;
 function extension() {
@@ -55,6 +54,7 @@ if (role === "dispatcher") {
 	}
 	setInterval(() => {}, 1000);
 } else if (role === "worker") {
+	const { default: childGuard } = await import("../../src/child-guard.ts");
 	const runtime = extension();
 	const hang = () => {
 		marker("shutdown-hang");
@@ -63,6 +63,7 @@ if (role === "dispatcher") {
 	if (scenario === "hang-before-guard") runtime.pi.on("session_shutdown", hang);
 	if (scenario === "startup-hang") runtime.pi.on("session_start", () => {
 		marker("startup-hang");
+		marker("ready");
 		return new Promise<void>(() => {});
 	});
 	childGuard(runtime.pi);
@@ -77,7 +78,6 @@ if (role === "dispatcher") {
 			descendant.once("error", reject);
 		});
 		setInterval(() => {}, 1000);
-		marker("ready");
 		await runtime.emit("session_start", { reason: "startup" });
 		throw new Error("Startup fixture must remain blocked before the guard's handler");
 	}
@@ -108,6 +108,7 @@ if (role === "dispatcher") {
 	}
 	marker("ready");
 } else if (role === "lifecycle") {
+	const { default: childGuard } = await import("../../src/child-guard.ts");
 	// Track even unref'ed timers: natural process exit alone would not catch an
 	// interval leaked by a clean replacement or resources opened by the factory.
 	const intervals = new Set<NodeJS.Timeout>();

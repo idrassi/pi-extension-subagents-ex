@@ -45,10 +45,12 @@ function killTree(pid: number | undefined) {
 	}
 }
 
-async function waitFor(predicate: () => boolean, message: string, timeout = 5000) {
+async function waitFor(predicate: () => boolean, message: string | (() => string), timeout = 5000) {
 	const deadline = Date.now() + timeout;
-	while (!predicate() && Date.now() < deadline) await delay(10);
-	assert.ok(predicate(), message);
+	while (!predicate()) {
+		if (Date.now() >= deadline) assert.fail(typeof message === "string" ? message : message());
+		await delay(10);
+	}
 }
 
 async function bounded<T>(pending: Promise<T>, timeout: number): Promise<T> {
@@ -190,16 +192,23 @@ test("guard cleans factory/start/shutdown/replacement resources, including unref
 
 test("actual dispatcher death cannot strand guard workers in async startup or shutdown", {
 	skip: process.platform === "win32",
-	concurrency: 5,
-	timeout: 15000,
+	// Each case starts a dispatcher, a worker and a descendant. Bound their
+	// startup fan-out separately from the orphan cleanup deadline below.
+	concurrency: 2,
+	timeout: 90000,
 }, async (t) => {
 	await Promise.all(["startup-hang", "shutdown-hang", "hang-before-guard", "watchdog-hang", "watchdog-clean-exit"].map((scenario) =>
-		t.test(scenario, { timeout: 12000 }, async () => {
+		t.test(scenario, { timeout: 30000 }, async () => {
 			const dir = directory();
 			const dispatcher = fixture([guardFixture, "dispatcher", dir, scenario]);
 			let workerPid: number | undefined;
 			try {
-				await waitFor(() => exists(dir, "ready"), `guard worker did not start: ${dispatcher.stderr()}`);
+				await waitFor(() => exists(dir, "ready"), () => {
+					const diagnostics = ["spawn-error", "worker.stderr"].filter((name) => exists(dir, name))
+						.map((name) => fs.readFileSync(path.join(dir, name), "utf8"));
+					return `Guard fixture ${scenario} not ready; markers: ${fs.readdirSync(dir).join(", ")}\n` +
+						[dispatcher.stderr(), ...diagnostics].join("\n");
+				}, 15000);
 				workerPid = pidFrom(dir, "worker-pid");
 				const descendantPid = pidFrom(dir, "descendant-pid");
 				assert.equal(isRunning(workerPid), true);
@@ -214,7 +223,7 @@ test("actual dispatcher death cannot strand guard workers in async startup or sh
 				}
 				await waitFor(
 					() => !isRunning(workerPid!) && !isRunning(descendantPid),
-					`orphan survived ${scenario}: ${fs.readFileSync(path.join(dir, "worker.stderr"), "utf8")}`,
+					() => `orphan survived ${scenario}: ${fs.readFileSync(path.join(dir, "worker.stderr"), "utf8")}`,
 					7000,
 				);
 			} finally {

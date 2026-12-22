@@ -209,7 +209,8 @@ export default function mockProvider(pi: ExtensionAPI) {
 				void (async () => {
 					stream.push({ type: "start", partial: message });
 					stream.push({ type: "text_start", contentIndex: 0, partial: message });
-					for (let i = 0; i < (prompt.includes("STREAM_PROGRESS_LONG") ? 24 : 12); i++) {
+					const gate = process.env.SUBAGENTS_TEST_STREAM_GATE;
+					for (let i = 0; gate ? !fs.existsSync(gate) : i < 12; i++) {
 						await new Promise((r) => setTimeout(r, 75));
 						if (summary && prompt.includes("NATIVE_SUMMARY_ABORT") && i === 6) abortNative?.();
 						if (options?.signal?.aborted) {
