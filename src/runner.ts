@@ -559,6 +559,7 @@ export class Runner {
 			let finished = false;
 			let settled = false;
 			let settledAborted = false;
+			let postAnswerCompactionAborted = false;
 			let settledEventSeen = false;
 			let firstTokenSeen = false;
 			let stopping: RunStop | undefined;
@@ -762,6 +763,12 @@ export class Runner {
 					if (observeRetry(record, attempt, event)) update();
 					return;
 				}
+				if (event.type === "agent_start") postAnswerCompactionAborted = false;
+				if (event.type === "compaction_end") {
+					// Pi can report the entire session as aborted when only maintenance
+					// after a completed answer was cancelled. A length stop may need recovery.
+					postAnswerCompactionAborted = attempt.stopReason === "stop" && event.aborted === true && event.willRetry === false;
+				}
 				if (event.type === "entry_appended" || event.type === "compaction_end") {
 					await accounting.recover();
 					update(false);
@@ -787,9 +794,11 @@ export class Runner {
 				}
 				if (event.type === "agent_settled" && !settled && !stopping) {
 					settled = true;
-					// A cancellation during backoff can leave an error as the last
-					// assistant message. Do not mistake it for a replayable task error.
-					settledAborted = event.aborted === true;
+					// Older Pi versions omit aborted. A cancelled backoff can leave a
+					// provider error as the last message; never replay it as a task failure.
+					settledAborted = event.aborted === undefined
+						? attempt.nativeRetries?.status === "cancelled"
+						: event.aborted === true && !postAnswerCompactionAborted;
 					this.active.delete(record.id);
 					attempt.rpcPhase = "stats";
 					await accounting.captureStats(statsUsage(await request("get_session_stats")));

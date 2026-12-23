@@ -133,6 +133,13 @@ rl.on("line", async (line) => {
 		process.stdout.write("not json\n");
 		return;
 	}
+	if (scenario.startsWith("compaction-abort")) {
+		record(assistant("answer", 1, scenario === "compaction-abort-recovery" ? "length" : "stop"));
+		send({ type: "agent_end", willRetry: false });
+		send({ type: "compaction_end", reason: "overflow", aborted: true, willRetry: false });
+		if (scenario === "compaction-abort-followup") send({ type: "agent_start" });
+		return send({ type: "agent_settled", aborted: true });
+	}
 	if (scenario.startsWith("native-")) {
 		const retry = (delayMs) => {
 			record({ ...assistant("", 1, "error", "429: busy"), subagentsExUsageEventId: `limited-${messages.length}` });
@@ -153,9 +160,9 @@ rl.on("line", async (line) => {
 		} else {
 			retry(800);
 			if (scenario === "native-hang") return;
-			if (scenario === "native-cancel") {
+			if (scenario === "native-cancel" || scenario === "native-cancel-legacy") {
 				send({ type: "auto_retry_end", attempt: 1, success: false, finalError: "Retry cancelled" });
-				return send({ type: "agent_settled", aborted: true });
+				return scenario === "native-cancel-legacy" ? settle() : send({ type: "agent_settled", aborted: true });
 			}
 			await new Promise((resolve) => setTimeout(resolve, 800));
 		}

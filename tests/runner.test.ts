@@ -65,12 +65,25 @@ test("native backoff outlives the stall window, but a lost retry still times out
 	assert.equal(lost.nativeRetries?.exhausted, 0);
 });
 
+test("aborted compaction preserves a completed answer but not interrupted recovery or follow-up work", async () => {
+	const completed = await runnerFor("compaction-abort").run(defaults, agent, "test");
+	assert.equal(completed.status, "ok");
+	assert.equal(getFinalOutput(completed.messages), "answer");
+	for (const scenario of ["compaction-abort-recovery", "compaction-abort-followup"]) {
+		const run = await runnerFor(scenario).run(defaults, agent, "test", { retries: 2 });
+		assert.equal(run.status, "aborted", scenario);
+		assert.equal(run.attempts, 1);
+	}
+});
+
 test("Pi cancellation on the last native retry is neither exhaustion nor a replayable error", async () => {
-	const run = await runnerFor("native-cancel").run(defaults, agent, "test", { retries: 2 });
-	assert.equal(run.status, "aborted");
-	assert.equal(run.attempts, 1);
-	assert.equal(run.nativeRetries?.status, "cancelled");
-	assert.equal(run.nativeRetries?.exhausted, 0);
+	for (const scenario of ["native-cancel", "native-cancel-legacy"]) {
+		const run = await runnerFor(scenario).run(defaults, agent, "test", { retries: 2 });
+		assert.equal(run.status, "aborted", scenario);
+		assert.equal(run.attempts, 1);
+		assert.equal(run.nativeRetries?.status, "cancelled");
+		assert.equal(run.nativeRetries?.exhausted, 0);
+	}
 });
 
 test("cancellation and total deadlines still stop a child during native backoff", { timeout: 8000 }, async () => {
