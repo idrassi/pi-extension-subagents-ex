@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { STATE_DIR } from "./store.ts";
-import { isProcessAlive, readJson, withLock, writeJson } from "./files.ts";
+import { isProcessAlive, readJson, withLock, writeSharedJson } from "./files.ts";
 import { numberControl } from "./validation.ts";
 import { emptyUsage, type UsageStats } from "./types.ts";
 import { aggregateUsage } from "./format.ts";
@@ -245,11 +245,11 @@ export class Scheduler {
 	}
 
 	private async mutate<T>(fn: (state: TreeState) => { value: T; changed: boolean }): Promise<T> {
-		return withLock(this.file, () => {
+		return withLock(this.file, async () => {
 			const loaded = this.load();
 			const result = fn(loaded.state);
 			if (loaded.changed || result.changed) {
-				writeJson(this.file, loaded.state);
+				await writeSharedJson(this.file, loaded.state);
 				changes.get(this.file)?.notify();
 			}
 			return result.value;

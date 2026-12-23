@@ -2,6 +2,7 @@ import { agent, defaults, temp } from "./setup.ts";
 import test, { mock, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -389,6 +390,55 @@ test("abort during asynchronous Git export cannot release ownership ahead of the
 	await assertPatch(run, space.info);
 	assertGitExited(fault.dir);
 });
+
+function interceptLedgerRename(t: TestContext, file: string, platform: NodeJS.Platform, before: (tmp: string) => void) {
+	const rename = fs.renameSync;
+	const system = mock.method(os, "platform", () => platform);
+	const fault = mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+		if (to === file) before(String(from));
+		return rename(from, to);
+	});
+	syncBuiltinESMExports();
+	t.after(() => { fault.mock.restore(); system.mock.restore(); syncBuiltinESMExports(); });
+}
+
+test("Windows request release retries only the staged ledger rename under the same lock", async (t) => {
+	const scheduler = new Scheduler();
+	const release = await scheduler.acquireRequest("worker");
+	const original = fs.readFileSync(scheduler.file);
+	const attempts: string[] = [];
+	const failures = ["EPERM", "EBUSY", "EACCES"];
+	interceptLedgerRename(t, scheduler.file, "win32", (tmp) => {
+		assert.ok(fs.existsSync(`${scheduler.file}.lock`));
+		assert.deepEqual(fs.readFileSync(scheduler.file), original);
+		assert.deepEqual(JSON.parse(fs.readFileSync(tmp, "utf8")).requests, []);
+		attempts.push(tmp);
+		const code = failures.shift();
+		if (code) throw errno(code);
+	});
+	await release();
+	assert.ok(attempts.length >= 4); // The real Windows rename may also need a retry.
+	assert.equal(new Set(attempts).size, 1);
+	assert.deepEqual((await scheduler.snapshot()).requests, []);
+	assert.ok(!fs.existsSync(attempts[0]));
+	assert.ok(!fs.existsSync(`${scheduler.file}.lock`));
+});
+
+for (const [platform, code, expectedAttempts] of [["win32", "EPERM", 6], ["win32", "EIO", 1], ["linux", "EPERM", 1]] as const) {
+	test(`persistent ${platform} ledger rename ${code} preserves the last snapshot and releases the lock`, async (t) => {
+		const scheduler = new Scheduler();
+		await scheduler.addCost(0.25);
+		const original = fs.readFileSync(scheduler.file);
+		const failure = errno(code);
+		const attempts: string[] = [];
+		interceptLedgerRename(t, scheduler.file, platform, (tmp) => { attempts.push(tmp); throw failure; });
+		await assert.rejects(scheduler.addCost(0.5), (error) => error === failure);
+		assert.equal(attempts.length, expectedAttempts);
+		assert.deepEqual(fs.readFileSync(scheduler.file), original);
+		assert.ok(attempts.every((tmp) => !fs.existsSync(tmp)));
+		assert.ok(!fs.existsSync(`${scheduler.file}.lock`));
+	});
+}
 
 test("cancelled scheduler async waiters finish cleanup only after a contended ledger unlocks", { timeout: 10000 }, async (t) => {
 	const scheduler = new Scheduler(undefined, { concurrency: 1, maxRequests: 1 });
