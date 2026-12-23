@@ -33,10 +33,7 @@ jobs:
       - run: npm run check:production
       # The full integration fixture also exercises executeTool/agent_before_settle,
       # which are newer than this SDK. Do not pretend those APIs exist at the floor.
-      - run: >-
-          node --test tests/agents.test.ts tests/contracts.test.ts tests/plan.test.ts
-          tests/runner.test.ts tests/store.test.ts tests/worktree.test.ts
-          tests/request-guard.test.ts tests/measurement.test.ts
+      - run: npm run test:minimum
 
   test:
     name: ${{ matrix.os }} / Node ${{ matrix.node }} / pi ${{ matrix.pi }}

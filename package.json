@@ -8,6 +8,8 @@
     "check": "tsc --noEmit",
     "check:production": "tsc --noEmit --project tsconfig.production.json",
     "test": "node --test --test-concurrency=2 tests/*.test.ts",
+    "test:minimum": "node --test tests/contracts.test.ts tests/plan.test.ts tests/runner.test.ts tests/store.test.ts tests/worktree.test.ts tests/request-guard.test.ts tests/measurement.test.ts",
+    "test:matrix": "node scripts/test-matrix.ts",
     "eval": "node scripts/evaluate.ts",
     "measure": "node scripts/measure.ts"
   },
@@ -54,10 +56,10 @@
     "typebox": { "optional": true }
   },
   "devDependencies": {
-    "@earendil-works/pi-agent-core": "0.99.1",
-    "@earendil-works/pi-ai": "0.99.1",
-    "@earendil-works/pi-coding-agent": "0.99.1",
-    "@earendil-works/pi-tui": "0.99.1",
+    "@earendil-works/pi-agent-core": "1.11.0",
+    "@earendil-works/pi-ai": "1.11.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@earendil-works/pi-tui": "1.11.0",
     "@types/node": "24.0.0",
     "@types/proper-lockfile": "4.1.4",
     "typebox": "1.3.27",

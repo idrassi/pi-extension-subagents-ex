@@ -69,6 +69,7 @@ Use `/reload` after changes. These development installs refer to the checkout, w
 ```bash
 npm run check
 npm test
+npm run test:matrix
 npm run eval -- --check-fixtures
 npm run measure -- --repeats 3 --fanout 4
 ```
@@ -77,7 +78,16 @@ Tests use temporary repositories and deterministic subprocesses, including a loc
 
 ### Compatibility verification
 
-Local Linux verification covers Node **24.20.0** with pi **0.99.1/1.5.0/1.11.0**, and Node **22.19.0** with pi **0.99.1**. At the advertised pi **0.86.0** floor, production-source typechecking (`npm run check:production`) and a selected runtime smoke suite also pass on Node 22.19.0. The full development suite does **not** pass against that SDK: some fixtures deliberately exercise newer `executeTool`/`agent_before_settle` APIs. This distinction is not a claim of exhaustive minimum-version compatibility.
+`npm ci` installs pi **1.11.0** for development. `npm test` uses that local SDK and CLI, not the `pi` on your `PATH`.
+
+Before pushing, run `npm run test:matrix` to check the current working files on your Node version and OS:
+
+- **pi 0.86.0**: `npm run check:production` and `npm run test:minimum`. This is a smoke check, not the full suite: some fixtures require newer `executeTool`/`agent_before_settle` APIs.
+- **pi 0.99.1, 1.5.0 and 1.11.0**: `npm run check`, `npm run eval -- --check-fixtures` and `npm test`.
+
+The command tests one SDK at a time in temporary copies under the npm cache, leaving the checkout's `node_modules` and lockfile alone. It reports failed versions and exits nonzero if any fail. Package installation may need registry access; the tests run with `PI_OFFLINE=1`.
+
+This matrix passed locally on Linux with Node **22.19.0** and **24.20.0**.
 
 `.github/workflows/checks.yml` defines a minimum-version smoke job and full-suite jobs for selected Linux/macOS/Windows, Node, and pi combinations. Those workflow definitions are not evidence of completed CI or non-Linux validation. POSIX-only fault/process-group tests remain platform-conditional.
 
