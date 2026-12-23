@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import childGuard from "../src/child-guard.ts";
-import { Scheduler } from "../src/scheduler.ts";
+import { Scheduler, type TreeLimits } from "../src/scheduler.ts";
 
 function deferred() {
 	let resolve!: () => void;
@@ -12,10 +12,10 @@ function deferred() {
 }
 
 async function fixture(run: (f: {
-	scheduler: Scheduler; ctx: any; setIdle: (idle: boolean) => void;
+	scheduler: Scheduler; ctx: any; setIdle: (idle: boolean) => void; firstWait: Promise<void>;
 	emit: (name: string, event?: any) => Promise<any>; aborted: () => boolean;
-}) => Promise<void>) {
-	const scheduler = new Scheduler(undefined, { concurrency: 1, maxRequests: 1 });
+}) => Promise<void>, limits: Partial<TreeLimits> = {}) {
+	const scheduler = new Scheduler(undefined, { concurrency: 1, maxRequests: 1, ...limits });
 	const release = await scheduler.acquire("guard-owner");
 	const saved = { ...process.env };
 	process.env.PI_SUBAGENTS_EX_TREE_ID = scheduler.id;
@@ -23,11 +23,15 @@ async function fixture(run: (f: {
 	process.env.PI_SUBAGENTS_EX_TASK_NAMESPACE = "guard-owner-1";
 	process.env.PI_SUBAGENTS_EX_PARENT_PID = "0";
 	const handlers = new Map<string, Function[]>();
+	const firstWait = deferred();
 	let idle = false, aborted = false;
 	const ctx = { signal: undefined as AbortSignal | undefined, abort() { aborted = true; },
 		isIdle: () => idle, sessionManager: { getEntries: () => [] } };
 	childGuard({ on(name: string, fn: Function) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); },
-		registerCommand() {}, appendEntry() {},
+		registerCommand() {},
+		appendEntry(type: string, data: any) {
+			if (type === "subagents-ex-request-wait" && data.waiting) firstWait.resolve();
+		},
 	} as any);
 	const emit = async (name: string, event: any = {}) => {
 		let result;
@@ -39,7 +43,7 @@ async function fixture(run: (f: {
 		// Production maintenance polling is intentionally unreferenced. A bounded,
 		// referenced fixture deadline keeps Node 22 alive while awaiting that poll.
 		await Promise.race([
-			run({ scheduler, ctx, emit, setIdle: (value) => { idle = value; }, aborted: () => aborted }),
+			run({ scheduler, ctx, emit, firstWait: firstWait.promise, setIdle: (value) => { idle = value; }, aborted: () => aborted }),
 			new Promise<never>((_resolve, reject) => { deadline = setTimeout(() => reject(new Error("Guard fixture timed out")), 5000); }),
 		]);
 	} finally {
@@ -61,9 +65,10 @@ async function assertReleased(scheduler: Scheduler) {
 	assert.deepEqual((await scheduler.snapshot()).requests, []);
 }
 
-test("ordinary guard admission is idempotent and releases at assistant completion before tools", async () => fixture(async ({ scheduler, emit }) => {
+test("ordinary guard admission is idempotent and releases at assistant completion before tools", async () => fixture(async ({ scheduler, ctx, emit }) => {
+	ctx.model = { provider: "nano-gpt", id: "vendor/model" };
 	await Promise.all([emit("context"), emit("before_provider_request"), emit("context")]);
-	assert.equal((await scheduler.snapshot()).requests.filter((request) => request.active).length, 1);
+	assert.deepEqual((await scheduler.snapshot()).requests.map((r) => [r.provider, r.active]), [["nano-gpt", true]]);
 	await emit("message_end", { message: { role: "assistant", content: [], stopReason: "aborted",
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } } });
@@ -113,19 +118,22 @@ test("native admission uses its own signal and compaction-failed releases prompt
 	await assertReleased(scheduler);
 }));
 
-test("cancelled native admission returns cancel rather than a swallowed extension error", async () => fixture(async ({ scheduler, emit, aborted }) => {
-	const blocker = await scheduler.acquireRequest("other-request");
+test("native admission blocked by the selected provider returns cancel on abort", () => fixture(async ({ scheduler, ctx, emit, aborted, firstWait }) => {
+	ctx.model = { provider: "nano-gpt", id: "vendor/model" };
+	const blocker = await scheduler.acquireRequest("other-request", undefined, undefined, "nano-gpt");
 	try {
 		const controller = new AbortController();
 		const pending = emit("session_before_tree", branch(controller.signal));
-		for (let i = 0; i < 50 && (await scheduler.snapshot()).requests.length < 2; i++) await delay(10);
-		assert.equal((await scheduler.snapshot()).requests.length, 2);
+		await Promise.race([firstWait, pending]);
+		assert.deepEqual((await scheduler.snapshot()).requests.map((r) => [r.provider, r.active]), [
+			["nano-gpt", true], ["nano-gpt", false],
+		]);
 		controller.abort();
 		assert.deepEqual(await pending, { cancel: true });
 		assert.equal(aborted(), true);
 		assert.deepEqual((await scheduler.snapshot()).requests.map((request) => request.id), ["other-request"]);
 	} finally { await blocker(); }
-}));
+}, { maxRequests: 2, maxRequestsByProvider: { "nano-gpt": 1 } }));
 
 test("a new admission waits for an in-flight maintenance release", async () => fixture(async ({ scheduler, emit, setIdle }) => {
 	const prototype = Scheduler.prototype as any;

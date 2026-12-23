@@ -205,7 +205,14 @@ export default function mockProvider(pi: ExtensionAPI) {
 				stream.push({ type: "done", reason: message.stopReason as "stop" | "toolUse", message });
 				stream.end();
 			};
-			if (summary || prompt.includes("STREAM_PROGRESS")) {
+			if (prompt.includes("NATIVE_RETRY_429") && (prompt.includes("EXHAUST") || requestSequence <= 4)) {
+				message.content = [];
+				message.stopReason = "error";
+				message.errorMessage = '429: {"type":"rate_limit_error","code":"upstream_rate_limited"}';
+				requestLog("end", "error");
+				stream.push({ type: "error", reason: "error", error: message });
+				stream.end();
+			} else if (summary || prompt.includes("STREAM_PROGRESS")) {
 				void (async () => {
 					stream.push({ type: "start", partial: message });
 					stream.push({ type: "text_start", contentIndex: 0, partial: message });

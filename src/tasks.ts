@@ -3,7 +3,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-import { aggregateUsage, summarizeOutput, truncateToBytes } from "./format.ts";
+import { aggregateUsage, formatNativeRetries, summarizeOutput, truncateToBytes } from "./format.ts";
+import { interruptRetry } from "./native-retry.ts";
 import { boundedResult, compactDetails } from "./results.ts";
 import { readJson, writeJson } from "./files.ts";
 import { STATE_DIR } from "./store.ts";
@@ -90,6 +91,11 @@ export class TaskManager {
 					task.status = "interrupted";
 					task.endedAt = Date.now();
 					task.errorMessage = "Parent stopped before task settled. Inspect the saved runs and resume explicitly.";
+					for (const run of task.result?.details.results ?? []) {
+						if (run.nativeRetries?.status !== "retrying") continue;
+						interruptRetry(run);
+						task.summary = task.errorMessage;
+					}
 					this.save(task);
 				}
 				this.tasks.push({ ...task, result: undefined });
@@ -145,8 +151,10 @@ export class TaskManager {
 			task.runIds = result.details.results.map((run) => run.id);
 			task.usage = aggregateUsage(result.details.results);
 			task.status = status;
-			task.summary =
-				result.details.results.map((r) => `${r.agent}: ${r.status}, ${r.usage.turns} turns`).join("; ") || "(queued)";
+			task.summary = result.details.results.map((r) => {
+				const retries = r.nativeRetries ? `, ${formatNativeRetries(r.nativeRetries)}` : "";
+				return `${r.agent}: ${r.status}${retries}, ${r.usage.turns} turns`;
+			}).join("; ") || "(queued)";
 			this.save(task, changed);
 		};
 		task.done = Promise.resolve().then(async () => {
@@ -165,7 +173,10 @@ export class TaskManager {
 				task.errorMessage =
 					result.details.errorMessage ?? result.details.results.find((r) => r.status !== "ok")?.errorMessage;
 				const text = result.content.find((c) => c.type === "text");
-				task.summary = summarizeOutput(text?.type === "text" ? text.text : "");
+				const summary = summarizeOutput(text?.type === "text" ? text.text : "");
+				const retries = result.details.results.filter((r) => r.nativeRetries)
+					.map((r) => `${r.agent}: ${formatNativeRetries(r.nativeRetries)}`);
+				task.summary = summarizeOutput([summary, ...retries].join(" · "));
 			} catch (err) {
 				task.status = task.controller.signal.aborted ? "killed" : "error";
 				task.errorMessage = task.summary = err instanceof Error ? err.message : String(err);

@@ -103,6 +103,10 @@ export function compactRun(record: RunRecord | RunResult): RunResult {
 		startedAt: record.startedAt,
 		usage: copyUsage(record.usage),
 	};
+	if (record.nativeRetries) {
+		const { count, totalDelayMs, recovered, exhausted, attempt, maxAttempts, delayMs, status, httpStatus } = record.nativeRetries;
+		result.nativeRetries = { count, totalDelayMs, recovered, exhausted, attempt, maxAttempts, delayMs, status, httpStatus };
+	}
 	// These identities are exact, not labels or previews. Never shorten/drop them.
 	for (const key of ["treeId", "parentRunId", "resumeOf"] as const)
 		if (record[key] !== undefined) result[key] = record[key];
@@ -218,6 +222,13 @@ export function compactDetails(details: SubagentDetails): SubagentDetails {
 		if (jsonBytes(result) <= MAX_RESULT_DETAILS_BYTES) return result;
 		result.results = result.results.map((run) => smallerRun(run, outputBytes, metadataBytes));
 		result.truncated = true;
+	}
+	if (jsonBytes(result) > MAX_RESULT_DETAILS_BYTES) {
+		for (const run of result.results) {
+			if (!run.nativeRetries) continue;
+			delete run.nativeRetries;
+			run.metadataTruncated = true;
+		}
 	}
 	if (jsonBytes(result) > MAX_RESULT_DETAILS_BYTES)
 		throw new RangeError("Run identities and usage exceed the result budget; request a smaller page");

@@ -26,6 +26,7 @@ import { createWorktree, exportPatch, worktreeCwd } from "./worktree.ts";
 import { MAX_TIMEOUT_SECONDS, numberControl, validateControls, validatePrompt } from "./validation.ts";
 import { writeJson } from "./files.ts";
 import { VerificationCollector } from "./verification.ts";
+import { interruptRetry, observeRetry, validRetryEvent } from "./native-retry.ts";
 import {
 	ManagedUsageTracker,
 	copySessionForResume,
@@ -393,6 +394,8 @@ export class Runner {
 						evidence,
 					);
 				} finally {
+					interruptRetry(attempt, attempt.status === "aborted");
+					interruptRetry(record, attempt.status === "aborted");
 					// Pi may never create the planned session, especially on startup failure.
 					// Keep the attempt path for diagnostics but don't advertise it for resume.
 					if (!fs.existsSync(sessionFile)) delete record.sessionFile;
@@ -555,6 +558,7 @@ export class Runner {
 			let cleanupComplete = false;
 			let finished = false;
 			let settled = false;
+			let settledAborted = false;
 			let settledEventSeen = false;
 			let firstTokenSeen = false;
 			let stopping: RunStop | undefined;
@@ -647,15 +651,22 @@ export class Runner {
 				signalProcess("SIGTERM");
 				armEscalation();
 			};
-			const noteProgress = () => {
+			let stallWindowMs = 0;
+			const noteProgress = (backoffMs = 0) => {
 				if (!watchingProgress || stopping || finished || leaderExited || settled || waitingForRequest || waitingForSubagents.size) return;
-				if (stallTimer) stallTimer.refresh();
-				else
-					stallTimer = setTimeout(
-						() =>
-							stop(new RunStop("timeout", `No model or tool progress for ${this.stallTimeoutMs / 1000}s (stall timeout)`)),
-						this.stallTimeoutMs,
-					);
+				// Allow only the announced wait, not an indefinite pause until auto_retry_end.
+				// Ordinary progress restores the normal window. The run deadline is separate.
+				const windowMs = Math.min(2_147_483_647, this.stallTimeoutMs + backoffMs);
+				if (stallTimer && stallWindowMs === windowMs) {
+					stallTimer.refresh();
+					return;
+				}
+				clearStallTimer();
+				stallWindowMs = windowMs;
+				stallTimer = setTimeout(
+					() => stop(new RunStop("timeout", `No model or tool progress for ${this.stallTimeoutMs / 1000}s (stall timeout)`)),
+					windowMs,
+				);
 			};
 			const request = (type: string, payload: Record<string, unknown> = {}): Promise<any> =>
 				new Promise((res, rej) => {
@@ -718,7 +729,7 @@ export class Runner {
 				attempt.status =
 					stopping?.status ??
 					(settled && proc.exitCode === 0
-						? attempt.stopReason === "aborted"
+						? settledAborted || attempt.stopReason === "aborted"
 							? "aborted"
 							: attempt.stopReason === "stop" || attempt.stopReason === "length"
 								? "ok"
@@ -747,6 +758,10 @@ export class Runner {
 				if (event.type === "tool_execution_start" || event.type === "tool_execution_end")
 					provenance.observe(event, this.scheduler.id);
 				if (event.type === "agent_end") provenance.clear();
+				if (event.type === "auto_retry_start" || event.type === "auto_retry_end") {
+					if (observeRetry(record, attempt, event)) update();
+					return;
+				}
 				if (event.type === "entry_appended" || event.type === "compaction_end") {
 					await accounting.recover();
 					update(false);
@@ -772,6 +787,9 @@ export class Runner {
 				}
 				if (event.type === "agent_settled" && !settled && !stopping) {
 					settled = true;
+					// A cancellation during backoff can leave an error as the last
+					// assistant message. Do not mistake it for a replayable task error.
+					settledAborted = event.aborted === true;
 					this.active.delete(record.id);
 					attempt.rpcPhase = "stats";
 					await accounting.captureStats(statsUsage(await request("get_session_stats")));
@@ -799,6 +817,10 @@ export class Runner {
 				// Startup hooks can emit events before Pi reads get_commands. A
 				// run finished by such a hook is not settlement of our unsent task.
 				if (event.type === "agent_settled" && attempt.rpcPhase === "startup") return;
+				if (event.type === "auto_retry_start" || event.type === "auto_retry_end") {
+					if (!watchingProgress || stopping || !validRetryEvent(event)) return;
+					noteProgress(event.type === "auto_retry_start" ? event.delayMs : 0);
+				}
 				// Observe evidence/timing on arrival: queued accounting work must not hide a
 				// nested end or move a timing boundary past an asynchronous ledger await.
 				let evidenceChanged = false;

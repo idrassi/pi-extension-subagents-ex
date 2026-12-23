@@ -83,7 +83,24 @@ export interface RunArtifacts {
 	verification: VerificationEvidence[];
 }
 
+/** Bounded Pi assistant-turn retry telemetry. No provider payloads or task replays. */
+export interface NativeRetryStats {
+	/** Scheduled retries and backoff, including any interrupted wait. */
+	count: number;
+	totalDelayMs: number;
+	/** Counts of retry sequences, not individual requests. */
+	recovered: number;
+	exhausted: number;
+	/** Latest sequence, whose attempt number restarts after recovery. */
+	attempt: number;
+	maxAttempts: number;
+	delayMs: number;
+	status: "retrying" | "recovered" | "exhausted" | "failed" | "cancelled" | "interrupted";
+	httpStatus?: number;
+}
+
 export interface AttemptRecord {
+	nativeRetries?: NativeRetryStats;
 	number: number;
 	status: RunStatus;
 	startedAt: number;
@@ -119,6 +136,7 @@ export interface RunRecord {
 	step?: number;
 	/** Number of attempts started (0 while queued). */
 	attempts: number;
+	nativeRetries?: NativeRetryStats;
 	messages: Message[];
 	stderr: string;
 	usage: UsageStats;
@@ -167,6 +185,7 @@ export interface RunResult {
 	agentSource: AgentSource;
 	status: RunStatus;
 	attempts: number;
+	nativeRetries?: NativeRetryStats;
 	startedAt: number;
 	usage: UsageStats;
 	treeId?: string;

@@ -8,7 +8,7 @@ import { Type } from "typebox";
 import { BUNDLED_PROMPTS_DIR, discoverAgents, type AgentScope } from "./agents.ts";
 import { UsageLedger } from "./accounting.ts";
 import { openDashboard } from "./dashboard.ts";
-import { formatDuration, formatUsageStats, truncateToBytes } from "./format.ts";
+import { formatActiveRetry, formatDuration, formatUsageStats, truncateToBytes } from "./format.ts";
 import { registerHistoryTools } from "./history-tools.ts";
 import { boundedResult } from "./results.ts";
 import { buildPlan, type PlanInput } from "./plan.ts";
@@ -52,7 +52,10 @@ const Controls = {
 			description: "Optional assistant turn allowance across attempts; unset by default",
 		}),
 	),
-	retries: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_RETRIES })),
+	retries: Type.Optional(Type.Integer({
+		minimum: 0, maximum: MAX_RETRIES,
+		description: "Whole-task restarts in a fresh child context, not Pi's automatic model retries. May repeat side effects.",
+	})),
 	maxCost: Type.Optional(
 		Type.Number({
 			minimum: 0.000001,
@@ -127,10 +130,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		lastCtx.ui.setWidget(
 			"subagents-ex",
 			active.length
-				? active.slice(0, 8).map(
-						(t) =>
-							`${t.id.slice(0, 13)} · ${t.status} · ${t.label} · ${formatDuration(Date.now() - t.startedAt)} · $${t.usage.cost.toFixed(4)}`,
-					)
+				? active.slice(0, 8).map((t) => {
+						const status = formatActiveRetry(t.result?.details.results) ?? t.status;
+						return `${t.id.slice(0, 13)} · ${status} · ${t.label} · ${formatDuration(Date.now() - t.startedAt)} · $${t.usage.cost.toFixed(4)}`;
+					})
 				: undefined,
 			{ placement: "belowEditor" },
 		);
@@ -422,8 +425,13 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		handler: async (_args, ctx) => {
 			ensureSession(ctx);
 			const state = await runner.scheduler.snapshot();
+			const providers = Object.entries(state.limits.maxRequestsByProvider ?? {}).map(([provider, limit]) => {
+				const active = state.requests.filter((r) => r.active && r.provider === provider).length;
+				return `${provider} ${active}/${limit}`;
+			});
 			ctx.ui.notify(
-				`Agent tree: ${state.leases.filter((l) => l.active).length}/${state.limits.concurrency} active, ${state.runs}/${state.limits.maxRuns ?? "unlimited"} runs, ${state.turns}/${state.limits.maxTurns ?? "unlimited"} turns, $${state.cost.toFixed(4)}${state.limits.maxCost ? `/$${state.limits.maxCost}` : ""}; ${state.leases.filter((l) => l.processReserved).length}/${state.limits.maxProcesses} process slots, ${state.leases.filter((l) => !l.processReserved).length + state.requests.filter((r) => !r.active).length}/${state.limits.maxQueued} queued, ${state.requests.filter((r) => r.active).length}/${state.limits.maxRequests} model requests`,
+				`Agent tree: ${state.leases.filter((l) => l.active).length}/${state.limits.concurrency} active, ${state.runs}/${state.limits.maxRuns ?? "unlimited"} runs, ${state.turns}/${state.limits.maxTurns ?? "unlimited"} turns, $${state.cost.toFixed(4)}${state.limits.maxCost ? `/$${state.limits.maxCost}` : ""}; ${state.leases.filter((l) => l.processReserved).length}/${state.limits.maxProcesses} process slots, ${state.leases.filter((l) => !l.processReserved).length + state.requests.filter((r) => !r.active).length}/${state.limits.maxQueued} queued, ${state.requests.filter((r) => r.active).length}/${state.limits.maxRequests} model requests` +
+					(providers.length ? ` (${providers.join(", ")})` : ""),
 				"info",
 			);
 		},

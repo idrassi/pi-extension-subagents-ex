@@ -2,7 +2,7 @@
 
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
-import { aggregateUsage, formatDuration, formatUsageStats, truncateToBytes } from "./format.ts";
+import { aggregateUsage, formatDuration, formatNativeRetries, formatUsageStats, truncateToBytes } from "./format.ts";
 import { boundedResult, compactDetails } from "./results.ts";
 import type { RunResult, RunStatus, SubagentDetails } from "./types.ts";
 import { isRunFailed } from "./types.ts";
@@ -32,7 +32,11 @@ function statusIcon(status: RunStatus, theme: Theme): string {
 function recordHeaderLine(run: RunResult, theme: Theme): string {
 	let line = `${statusIcon(run.status, theme)} ${theme.fg("toolTitle", theme.bold(run.agent))}${theme.fg("muted", ` (${run.agentSource})`)}`;
 	if (run.status !== "ok" && run.status !== "running") line += ` ${theme.fg("error", `[${run.status}]`)}`;
-	if (run.attempts > 1) line += theme.fg("dim", ` attempt ${run.attempts}`);
+	if (run.attempts > 1) line += theme.fg("dim", ` task attempt ${run.attempts}`);
+	if (run.nativeRetries) {
+		const color = run.nativeRetries.status === "retrying" ? "warning" : run.status === "error" ? "error" : "dim";
+		line += "\n" + theme.fg(color, formatNativeRetries(run.nativeRetries));
+	}
 	return line;
 }
 

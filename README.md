@@ -117,7 +117,7 @@ Parallel calls accept 1–32 tasks and use the shared worker pool; chains accept
 | `cwd` | Top-level path is relative to the dispatcher; per-item paths are relative to that base. A single call resolves its path once. |
 | `timeout` | Optional positive seconds for each run, including queueing and retries; no total deadline by default. Cancellation uses SIGTERM, then SIGKILL after a 5-second grace period. Artifact export and cleanup can add time after the deadline. |
 | `maxTurns` | Optional positive integer; total assistant turns allowed across attempts, unlimited by default. The child guard checks before starting another turn. |
-| `retries` | Integer 0–3; retries task errors and invalid final JSON after a complete RPC exchange. Does not replay startup or transport failures, prompts consumed by an extension, cancellations, timeouts, or exhausted budgets. Earlier attempts and usage are retained. |
+| `retries` | Integer 0–3; **whole-task restarts** (default 0 unless set by the agent). Retries task errors and invalid final JSON after a complete RPC exchange. Does not replay startup or transport failures, prompts consumed by an extension, cancellations, timeouts, or exhausted budgets. Earlier attempts and usage are retained. |
 | `maxCost` | Positive USD ceiling for observed run cost across attempts, including reported nested usage. Requests already in flight can overshoot. |
 | `isolation` | `none` or `worktree`. Single: one checkout. Parallel: one per task, with per-task overrides. Chain: one shared checkout, specified only at the top level. |
 | `outputFormat` | `text` or `json`. JSON must be one complete value, without prose or fences. Applies to the final chain step. |
@@ -136,13 +136,29 @@ All bundled agents inherit the parent session's model and thinking level by defa
 { agent: "worker", task: "Implement X", model: "provider/model-id", thinking: "max" }
 ```
 
-Top-level timeout, turn, cost, and retry options are defaults **per run**, not one aggregate limit for the whole parallel call or chain. The shared tree limits below bound aggregate work. Retries start a fresh child context with failure feedback in the same checkout; they are not a rollback and may repeat side effects. Use `resume` to deliberately continue an existing conversation.
+Top-level timeout, turn, cost, and retry options are defaults **per run**, not one aggregate limit for the whole parallel call or chain. The shared tree limits below bound aggregate work. Task restarts start a fresh child context with failure feedback in the same checkout; they are not a rollback and may repeat side effects. Use `resume` to deliberately continue an existing conversation.
+
+### Model retries vs. task restarts
+
+Pi can retry a transient model failure (such as HTTP 429 or 503) **inside the same child session** even with `retries: 0`. Each worker has its own retry counter. A successful assistant response resets it, including a response that calls a tool. One worker can therefore recover repeatedly while another exhausts its retries.
+
+The tool display, background progress and `/agents` show, for example, `Pi retry 2/3 · 4s backoff · HTTP 429`. The final summary distinguishes recovery from exhaustion. Saved runs, their individual task attempts and `subagent_history` expose optional `nativeRetries` statistics: `count` and `totalDelayMs` count scheduled retries and delays, `recovered` and `exhausted` count sequences, and `status`, `attempt`, `maxAttempts`, `delayMs` and optional `httpStatus` describe the latest sequence. These come from `auto_retry_start` / `auto_retry_end`, not from counting errors. Older records, provider-internal retries and compaction retries have no such telemetry. `attempts` still counts whole-task attempts.
+
+For a busy provider, increase Pi's **turn** retry budget rather than replaying the entire task. For example, merge this into the child working directory's trusted `.pi/settings.json` (or `~/.pi/agent/settings.json` for all projects):
+
+```json
+{ "retry": { "enabled": true, "maxRetries": 6 } }
+```
+
+With Pi 1.11 defaults, three retries wait 2, 4 and 8 seconds. Six add 16, 32 and 60 seconds. This setting applies to all models in its scope, not just one provider. RPC children need a saved project trust decision to load project settings. The extension does not rewrite Pi settings or change provider routing. Retries still consume turns and reported usage.
+
+### Startup and timeouts
 
 **Startup:** Each attempt waits up to **60 seconds** for pi to initialize and answer `get_commands`. This includes extension and provider startup, but not scheduler queueing. The worker must report the budget guard before any task prompt is sent. Set `PI_SUBAGENTS_EX_STARTUP_TIMEOUT_MS` before launching the parent to change this limit. A shorter overall `timeout` still takes precedence. Subsequent RPC commands have a separate 15-second response deadline; this is not a limit on model execution.
 
 If startup times out, check extensions that perform network requests or wait for interactive input during initialization. Where the model and tools do not require other extensions, an agent can set `extensions: false` to load only the explicit guard. A failed startup may leave no child session: start a new run rather than resuming a missing file.
 
-Bundled agents have no turn cap or total runtime deadline. A progress watchdog stops a child after **10 minutes without model or tool progress**, returning `timeout` with a stall reason. It starts when the child is prompted, so time in the admission queue does not count. Model streaming (including thinking), message boundaries, and tool execution updates reset it; stderr and unrelated RPC responses do not. Parents waiting in `subagent` or `subagent_task_output` rely on their descendants' watchdogs and restart their own watchdog after the tool returns. Waiting for a managed model-request permit also pauses stall detection. An explicit `timeout` still bounds the entire run, including those waits. Set `PI_SUBAGENTS_EX_STALL_TIMEOUT_MS` to adjust the idle window, including for tools that legitimately run silently for longer than ten minutes.
+Bundled agents have no turn cap or total runtime deadline. A progress watchdog stops a child after **10 minutes without model or tool progress**, returning `timeout` with a stall reason. It starts when the child is prompted, so time in the admission queue does not count. Model streaming (including thinking), message boundaries, and tool execution updates reset it; stderr and unrelated RPC responses do not. Parents waiting in `subagent` or `subagent_task_output` rely on their descendants' watchdogs and restart their own watchdog after the tool returns. Waiting for a managed model-request permit also pauses stall detection. Pi's announced retry backoff extends the current stall window by that delay only; the watchdog still catches a missing retry. An explicit `timeout` still bounds the entire run, including those waits. Set `PI_SUBAGENTS_EX_STALL_TIMEOUT_MS` to adjust the idle window, including for tools that legitimately run silently for longer than ten minutes.
 
 Results publish compact run summaries, not transcripts. Exact run/tree/lineage IDs and all seven usage fields are preserved; output, task descriptions, errors, verification lists, and optional metadata can be shortened or omitted. Parallel results distinguish partial success. Failed orchestration and failed runs are flagged through pi's `tool_result` error hook while retaining structured details.
 
@@ -202,11 +218,20 @@ Set these variables before starting the parent session:
 | `PI_SUBAGENTS_EX_MAX_PROCESSES` | 64 | 1–256 retained worker-process reservations, including parked parents |
 | `PI_SUBAGENTS_EX_MAX_QUEUED` | 256 | 1–10,000 combined waiting worker/model-request admissions |
 | `PI_SUBAGENTS_EX_MAX_REQUESTS` | 20 | 1–128 active managed model-request operations |
+| `PI_SUBAGENTS_EX_MAX_REQUESTS_BY_PROVIDER` | unset | JSON object mapping Pi provider IDs to additional concurrent request limits (1–128 each) |
 | `PI_SUBAGENTS_EX_MAX_RUNS` | unset | Optional 1–10,000 admitted runs, including resumed runs; queued requests consume an admission |
 | `PI_SUBAGENTS_EX_MAX_TOTAL_TURNS` | unset | Optional 1–100,000 child assistant turns |
 | `PI_SUBAGENTS_EX_MAX_COST` | unset | Positive observed USD ceiling for the tree |
 | `PI_SUBAGENTS_EX_STARTUP_TIMEOUT_MS` | 60000 | 1–2,147,483,000 milliseconds for each child’s initial RPC handshake; not stored in the tree ledger |
 | `PI_SUBAGENTS_EX_STALL_TIMEOUT_MS` | 600000 | 1–2,147,483,000 milliseconds without model or tool progress per child; read from the environment, not stored in the tree ledger |
+
+To let workers run in parallel but send only one managed NanoGPT request at a time, start a **new** parent session:
+
+```sh
+PI_SUBAGENTS_EX_MAX_REQUESTS_BY_PROVIDER='{"nano-gpt":1}' pi
+```
+
+Keys match Pi's exact provider ID, not a model name or a gateway's upstream pin. Use up to 128 keys, each 1–128 ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit. The global cap still applies to every request, including unlisted providers. A saturated provider does not block eligible requests to others; eligible requests keep FIFO order. `/agents-budget` shows active requests and caps per configured provider. These are concurrency limits, not requests-per-minute quotas.
 
 With no overrides, run and turn totals are tracked without a cumulative ceiling. These defaults follow Claude Code's documented [20-subagent concurrency and unlimited session spawn count](https://code.claude.com/docs/en/sub-agents#concurrent-subagent-limit) and [10-minute progress watchdog](https://code.claude.com/docs/en/env-vars). This extension queues work above its active-worker limit and accepts up to 32 tasks per parallel call.
 
@@ -214,7 +239,7 @@ The first mutation fixes shared tree limits in the session's durable ledger; res
 
 The shared ledger deduplicates each reported charge atomically across the child guard, RPC observer, and durable recovery. Every attempt exit reconciles flushed session messages and native `usage`, `compaction`, and `branch_summary` entries before applying any remaining statistics delta. The remainder is frozen at a recovered pre-shutdown checkpoint, so shutdown entries cannot hide a separate statistics-only charge. This relies on pi's supported persistence/shutdown ordering, not an atomic snapshot with arbitrary concurrent session writers. Historical entries in copied continuations are excluded. An incomplete final JSONL write is tolerated; other malformed records fail recovery rather than silently discarding usage. This cannot recover provider usage that was never reported or flushed.
 
-Model-request reservations span stream consumption and provider retries, and are released before ordinary tools execute. Native compaction and branch summaries share the same cap. Child idle-cache warming is disabled because it has no usable assistant-completion boundary for permit release. A request-operation cap may conservatively retain a permit across native maintenance retries or sequential summary calls.
+Model-request reservations span stream consumption and provider-internal retries, and are released before ordinary tools execute. A Pi assistant-turn retry releases its permit before backoff and queues again for the next request. Native compaction and branch summaries share the same cap. Child idle-cache warming is disabled because it has no usable assistant-completion boundary for permit release. A request-operation cap may conservatively retain a permit across native maintenance retries or sequential summary calls.
 
 Delegation is available at depths 0–2; workers at depth 3 cannot delegate further. `extensions: false` also disables further delegation. Custom extensions that make their own model requests outside the guarded ordinary/native events are outside these request/turn controls.
 

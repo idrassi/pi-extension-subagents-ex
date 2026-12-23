@@ -1,7 +1,7 @@
 /** Explicit bounded reads keep bulk run data out of routine control-plane results. */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { truncateToBytes } from "./format.ts";
+import { formatNativeRetries, truncateToBytes } from "./format.ts";
 import { boundedResult } from "./results.ts";
 import { getRunOutputPage, listRunsPage } from "./store.ts";
 import { numberControl } from "./validation.ts";
@@ -17,6 +17,7 @@ export function registerHistoryTools(pi: ExtensionAPI): void {
 			let limit = numberControl(params.limit ?? 30, "limit", 1, 50, true)!;
 			const summarize = (page: ReturnType<typeof listRunsPage>) => page.runs.map((run) => ({
 				id: run.id, agent: truncateToBytes(run.agent, 128).text, status: run.status,
+				attempts: run.attempts, nativeRetries: run.nativeRetries,
 				task: truncateToBytes(run.task, 256).text, cost: run.cost, ts: run.ts, durationMs: run.durationMs,
 			}));
 			let page = listRunsPage({ ...params, limit });
@@ -26,7 +27,7 @@ export function registerHistoryTools(pi: ExtensionAPI): void {
 				page = listRunsPage({ ...params, limit });
 				runs = summarize(page);
 			}
-			return boundedResult(runs.map((run) => `${run.id} ${run.agent} ${run.status} $${run.cost.toFixed(4)} — ${run.task}`).join("\n") || "No saved runs.",
+			return boundedResult(runs.map((run) => `${run.id} ${run.agent} ${run.status} $${run.cost.toFixed(4)}${run.nativeRetries ? ` · ${formatNativeRetries(run.nativeRetries)}` : ""} — ${run.task}`).join("\n") || "No saved runs.",
 				{ runs, nextCursor: page.nextCursor });
 		},
 	});

@@ -5,7 +5,7 @@
 
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { type Component, matchesKey, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { formatDuration, formatTokens, shortenPath, summarizeOutput } from "./format.ts";
+import { formatActiveRetry, formatDuration, formatNativeRetries, formatTokens, shortenPath, summarizeOutput } from "./format.ts";
 import { type RunSummary, loadRun } from "./store.ts";
 import type { ManagedTask, TaskManager } from "./tasks.ts";
 
@@ -60,6 +60,7 @@ export async function openDashboard(
 			let wrappedDetail: string[] = [];
 			let view: "list" | "detail" = "list";
 			let detailLines: string[] = [];
+			let liveTask: ManagedTask | undefined;
 			let detailTitle = "";
 			let detailOffset = 0;
 			let cachedHistory: RunSummary[] = [];
@@ -81,8 +82,11 @@ export async function openDashboard(
 			const timer = setInterval(() => {
 				if (view === "list") {
 					rebuild();
-					tui.requestRender();
-				}
+				} else if (liveTask) {
+					detailLines = taskDetail(liveTask);
+					if (liveTask.endedAt) liveTask = undefined;
+				} else return;
+				tui.requestRender();
 			}, 1000);
 			timer.unref?.();
 
@@ -124,6 +128,14 @@ export async function openDashboard(
 						`${theme.fg("muted", "cost:")} $${run.cost.toFixed(4)}` +
 						(run.model ? `  ${theme.fg("muted", "model:")} ${run.model}` : ""),
 				);
+				const retries = stored?.nativeRetries ?? run.nativeRetries;
+				if (retries) {
+					lines.push(theme.fg("accent", formatNativeRetries(retries)));
+					if (stored && stored.attempts > 1) {
+						for (const attempt of stored.attemptHistory ?? [])
+							lines.push(theme.fg("dim", `Task attempt ${attempt.number}: ${formatNativeRetries(attempt.nativeRetries) || "no Pi retries"}`));
+					}
+				}
 				lines.push(theme.fg("muted", `cwd: ${shortenPath(run.cwd)}`));
 				if (stored?.worktree) {
 					lines.push(theme.fg("muted", `worktree: ${shortenPath(stored.worktree.path)} (${stored.worktree.branch})`));
@@ -147,7 +159,9 @@ export async function openDashboard(
 				if (!row) return;
 				if (row.kind === "task" && row.task) {
 					detailTitle = row.task.id;
-					detailLines = taskDetail(tasks.get(row.task.id) ?? row.task);
+					const task = tasks.get(row.task.id) ?? row.task;
+					detailLines = taskDetail(task);
+					liveTask = task.endedAt ? undefined : task;
 				} else if (row.kind === "run" && row.run) {
 					detailTitle = row.run.id;
 					detailLines = runDetail(row.run);
@@ -195,7 +209,8 @@ export async function openDashboard(
 								"dim",
 								`${t.status} ${formatDuration((t.endedAt ?? Date.now()) - t.startedAt)} $${t.usage.cost.toFixed(4)}`,
 							);
-						const preview = truncatePlain(summarizeOutput(t.summary, 60), Math.max(20, width - 10));
+						const preview = formatActiveRetry(t.result?.details.results) ??
+							truncatePlain(summarizeOutput(t.summary, 80), Math.max(20, width - 10));
 						line += `\n    ${theme.fg("dim", preview)}`;
 					} else if (row.run) {
 						const r = row.run;
@@ -203,7 +218,8 @@ export async function openDashboard(
 							`${cursor} ${statusIcon(r.status, theme)} ${theme.fg("muted", "history ")} ` +
 							`${theme.fg("toolTitle", r.agent)} ` +
 							theme.fg("dim", `${r.status} ${formatDuration(r.durationMs)} $${r.cost.toFixed(4)}`);
-						const preview = truncatePlain(r.task, Math.max(20, width - 10));
+						const retries = r.nativeRetries ? `${formatNativeRetries(r.nativeRetries)} · ` : "";
+						const preview = truncatePlain(retries + r.task, Math.max(20, width - 10));
 						line += `\n    ${theme.fg("dim", preview)}`;
 					} else {
 						continue;
@@ -273,6 +289,7 @@ export async function openDashboard(
 					// detail view
 					if (matchesKey(data, "escape") || matchesKey(data, "q")) {
 						view = "list";
+						liveTask = undefined;
 						rebuild();
 					} else if (matchesKey(data, "up")) {
 						detailOffset = Math.max(0, detailOffset - 1);

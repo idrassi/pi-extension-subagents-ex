@@ -17,6 +17,8 @@ export interface TreeLimits {
 	/** New waiting admissions, shared by the worker and request queues. */
 	maxQueued: number;
 	maxRequests: number;
+	/** Additional concurrent request ceilings keyed by exact Pi provider ID. */
+	maxRequestsByProvider?: Record<string, number>;
 	maxRuns?: number;
 	maxTurns?: number;
 	maxCost?: number;
@@ -35,6 +37,7 @@ interface RequestReservation {
 	id: string;
 	pid: number;
 	leaseId?: string;
+	provider?: string;
 	active: boolean;
 	order: number;
 	/** Prevents an old release callback from releasing a later reservation of the same ID. */
@@ -53,6 +56,32 @@ export interface TreeState {
 }
 
 export class BudgetError extends Error {}
+
+function providerLimits(option?: Record<string, number>): Record<string, number> | undefined {
+	const name = option === undefined ? "PI_SUBAGENTS_EX_MAX_REQUESTS_BY_PROVIDER" : "maxRequestsByProvider";
+	const objectError = `${name} must be a JSON object of provider request limits`;
+	let value = option;
+	if (value === undefined) {
+		const raw = process.env[name];
+		if (raw === undefined) return undefined;
+		try {
+			value = JSON.parse(raw);
+		} catch {
+			throw new Error(objectError);
+		}
+	}
+	if (!value || typeof value !== "object" || ![Object.prototype, null].includes(Object.getPrototypeOf(value)))
+		throw new Error(objectError);
+	const entries = Object.entries(value);
+	if (entries.length > 128) throw new Error(`${name} must contain at most 128 providers`);
+	for (const [provider, cap] of entries) {
+		if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(provider))
+			throw new Error(`${name} provider IDs must start with a letter or digit and use 1–128 letters, digits, dots, underscores or hyphens`);
+		if (!Number.isInteger(cap) || cap < 1 || cap > 128)
+			throw new Error(`${name}.${provider} must be an integer between 1 and 128`);
+	}
+	return entries.length ? Object.fromEntries(entries) : undefined;
+}
 
 /** One shared watcher per tree/process; bounded polling also covers missed events and dead holders. */
 class Changes {
@@ -149,6 +178,8 @@ export class Scheduler {
 				limits?.maxCost ??
 				numberControl(process.env.PI_SUBAGENTS_EX_MAX_COST, "PI_SUBAGENTS_EX_MAX_COST", 0.000001, 1_000_000),
 		};
+		const maxRequestsByProvider = providerLimits(limits?.maxRequestsByProvider);
+		if (maxRequestsByProvider) this.limits.maxRequestsByProvider = maxRequestsByProvider;
 		numberControl(this.limits.concurrency, "concurrency", 1, 32, true);
 		numberControl(this.limits.maxProcesses, "maxProcesses", 1, 256, true);
 		numberControl(this.limits.maxQueued, "maxQueued", 1, 10_000, true);
@@ -163,7 +194,7 @@ export class Scheduler {
 		const saved = readJson<TreeState>(this.file);
 		const state: TreeState = saved ?? {
 			id: this.id,
-			limits: { ...this.limits },
+			limits: structuredClone(this.limits),
 			runs: 0,
 			turns: 0,
 			cost: 0,
@@ -259,9 +290,15 @@ export class Scheduler {
 	}
 	private canRequest(state: TreeState, request: RequestReservation): boolean {
 		if (request.active) return true;
-		if (state.requests.filter((r) => r.active).length >= state.limits.maxRequests) return false;
+		const active = state.requests.filter((r) => r.active);
+		if (active.length >= state.limits.maxRequests) return false;
+		// A saturated provider keeps its queue position but cannot block other providers.
+		const remaining = new Map(Object.entries(state.limits.maxRequestsByProvider ?? {}));
+		for (const { provider } of active) {
+			if (provider && remaining.has(provider)) remaining.set(provider, remaining.get(provider)! - 1);
+		}
 		const first = state.requests
-			.filter((r) => !r.active)
+			.filter((r) => !r.active && (!r.provider || (remaining.get(r.provider) ?? Infinity) > 0))
 			.reduce<RequestReservation | undefined>((first, r) => (!first || r.order < first.order ? r : first), undefined);
 		return first?.id === request.id;
 	}
@@ -374,6 +411,7 @@ export class Scheduler {
 		id: string,
 		signal?: AbortSignal,
 		onWait?: (waiting: boolean) => void,
+		provider?: string,
 	): Promise<() => Promise<void>> {
 		signal?.throwIfAborted();
 		const reservation = await this.mutate((state) => {
@@ -385,7 +423,9 @@ export class Scheduler {
 			const leaseId = process.env.PI_SUBAGENTS_EX_LEASE_ID ?? state.leases.find((l) => l.id === id)?.id;
 			if (leaseId && !state.leases.some((l) => l.id === leaseId && l.processReserved))
 				throw new Error("Scheduler lease was lost or has not reserved a process");
-			const request: RequestReservation = { id, pid: process.pid, leaseId, active: false, order: state.sequence, token: randomUUID() };
+			const request: RequestReservation = {
+				id, pid: process.pid, leaseId, provider, active: false, order: state.sequence, token: randomUUID(),
+			};
 			state.requests.push(request);
 			const ready = this.canRequest(state, request);
 			if (!ready) {

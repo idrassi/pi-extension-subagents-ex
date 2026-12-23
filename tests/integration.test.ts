@@ -8,7 +8,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Runner, type RunnerOptions } from "../src/runner.ts";
 import { Scheduler } from "../src/scheduler.ts";
 import { getFinalOutput } from "../src/format.ts";
-import type { RunDefaults, RunOverrides } from "../src/types.ts";
+import { loadRunById, listRuns } from "../src/store.ts";
+import type { NativeRetryStats, RunDefaults, RunOverrides } from "../src/types.ts";
 
 const cli = path.join(
 	path.dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))),
@@ -63,6 +64,49 @@ test(
 		);
 	},
 );
+
+test("real Pi retries concurrent 429s independently inside one task attempt per child", { timeout: 30000 }, async () => {
+	const cwd = path.join(temp, "retry-project");
+	fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+	fs.writeFileSync(path.join(cwd, ".pi", "settings.json"),
+		JSON.stringify({ retry: { enabled: true, maxRetries: 6, baseDelayMs: 5 } }));
+	const runner = runnerFor(undefined, {
+		invocation: { command: process.execPath, prefix: [cli, "--approve", "--extension", provider] },
+	});
+	const updates: NativeRetryStats[] = [];
+	const [recovered, failed] = await Promise.all([
+		runner.run({ ...defaults, cwd }, worker, "NATIVE_RETRY_429", { timeoutSeconds: 20 }),
+		runner.run({ ...defaults, cwd }, worker, "NATIVE_RETRY_429 EXHAUST", { timeoutSeconds: 20 }, undefined, undefined, (run) => {
+			if (run.nativeRetries) updates.push(run.nativeRetries);
+		}),
+	]);
+	assert.equal(recovered.status, "ok", recovered.errorMessage);
+	assert.equal(recovered.errorMessage, undefined);
+	assert.equal(recovered.usage.turns, 5);
+	assert.deepEqual(recovered.nativeRetries, {
+		count: 4, totalDelayMs: 75, recovered: 1, exhausted: 0, attempt: 4, maxAttempts: 6,
+		delayMs: 40, status: "recovered", httpStatus: 429,
+	});
+	assert.equal(failed.status, "error");
+	assert.match(failed.errorMessage!, /upstream_rate_limited/);
+	assert.equal(failed.usage.turns, 7);
+	assert.deepEqual(failed.nativeRetries, {
+		count: 6, totalDelayMs: 315, recovered: 0, exhausted: 1, attempt: 6, maxAttempts: 6,
+		delayMs: 160, status: "exhausted", httpStatus: 429,
+	});
+	assert.deepEqual([...new Set(updates.filter((u) => u.status === "retrying").map((u) => u.delayMs))], [5, 10, 20, 40, 80, 160]);
+	for (const run of [recovered, failed]) {
+		assert.equal(run.attempts, 1);
+		const stored = loadRunById(run.id)!;
+		assert.deepEqual(stored.nativeRetries, run.nativeRetries);
+		assert.deepEqual(stored.attemptHistory![0].nativeRetries, run.nativeRetries);
+		assert.deepEqual(listRuns(10).find((r) => r.id === run.id)?.nativeRetries, run.nativeRetries);
+	}
+	const tree = await runner.scheduler.snapshot();
+	assert.equal(tree.turns, 12);
+	assert.ok(Math.abs(tree.cost - 0.12) < 1e-8);
+	assert.deepEqual(tree.requests, []);
+});
 
 test("real pi waits for a slow extension beyond the ordinary 15s RPC deadline", { timeout: 40000 }, async () => {
 	const slow = path.join(temp, "slow-start.ts");
@@ -257,12 +301,12 @@ test("real request cap holds through streamed responses and excludes request que
 	}
 });
 
-test("cancellation removes a real model-request waiter without starting its provider", { timeout: 30000 }, async () => {
+test("cancellation removes a real provider-capped waiter despite spare global capacity", { timeout: 30000 }, async () => {
 	const log = path.join(temp, "request-cancel.jsonl");
 	const gate = path.join(temp, "release-stream");
 	process.env.SUBAGENTS_TEST_REQUEST_LOG = log;
 	process.env.SUBAGENTS_TEST_STREAM_GATE = gate;
-	const scheduler = new Scheduler(undefined, { concurrency: 2, maxRequests: 1 });
+	const scheduler = new Scheduler(undefined, { concurrency: 2, maxRequests: 2, maxRequestsByProvider: { "subagents-test": 1 } });
 	const runner = runnerFor(scheduler, { stallTimeoutMs: 5000 });
 	const holder = new AbortController();
 	const waiter = new AbortController();

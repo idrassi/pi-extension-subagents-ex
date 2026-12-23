@@ -54,7 +54,7 @@ export default function childGuard(pi: ExtensionAPI) {
 			try {
 				requestRelease = await scheduler.acquireRequest(namespace, signal, (waiting) => {
 					pi.appendEntry("subagents-ex-request-wait", { waiting });
-				});
+				}, ctx.model?.provider);
 			} catch (err) {
 				admissionAborted = signal?.aborted === true;
 				pi.appendEntry("subagents-ex-limit", { status: "budget", reason: `Request admission failed: ${String(err)}` });

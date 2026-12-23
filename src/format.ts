@@ -4,7 +4,7 @@
 
 import * as os from "node:os";
 import type { Message, Usage } from "@earendil-works/pi-ai";
-import type { RunRecord, RunStatus, UsageStats } from "./types.ts";
+import type { NativeRetryStats, RunRecord, RunResult, RunStatus, UsageStats } from "./types.ts";
 import { emptyUsage } from "./types.ts";
 
 export function formatTokens(count: number): string {
@@ -23,6 +23,31 @@ export function formatDuration(ms: number): string {
 	if (minutes < 60) return rest ? `${minutes}m${rest}s` : `${minutes}m`;
 	const hours = Math.floor(minutes / 60);
 	return `${hours}h${minutes % 60}m`;
+}
+
+export function formatNativeRetries(stats?: NativeRetryStats): string {
+	if (!stats) return "";
+	const code = stats.httpStatus ? ` · HTTP ${stats.httpStatus}` : "";
+	if (stats.status === "retrying")
+		return `Pi retry ${stats.attempt}/${stats.maxAttempts} · ${formatDuration(stats.delayMs)} backoff${code}`;
+	const parts = [`Pi retries: ${stats.count}`];
+	if (stats.recovered) parts.push(`${stats.recovered} recovered`);
+	if (stats.exhausted) {
+		const limit = stats.status === "exhausted" ? ` (${stats.attempt}/${stats.maxAttempts})` : "";
+		parts.push(`${stats.exhausted} exhausted${limit}`);
+	}
+	if (stats.status !== "recovered" && stats.status !== "exhausted") parts.push(stats.status);
+	parts.push(`${formatDuration(stats.totalDelayMs)} backoff`);
+	return parts.join(" · ") + code;
+}
+
+/** Keep a waiting worker visible even when it isn't the first parallel result. */
+export function formatActiveRetry(runs?: RunResult[]): string | undefined {
+	const waiting = runs?.filter((r) => r.nativeRetries?.status === "retrying");
+	if (!waiting?.length) return undefined;
+	const first = waiting[0];
+	return `${first.agent}: ${formatNativeRetries(first.nativeRetries)}` +
+		(waiting.length > 1 ? ` (+${waiting.length - 1} more)` : "");
 }
 
 export function formatUsageStats(

@@ -5,7 +5,7 @@ import type { ExecutionPlan } from "./plan.ts";
 import { expandTask } from "./plan.ts";
 import { Runner, mapWithConcurrencyLimit } from "./runner.ts";
 import { claimWorktree, registerWorktree } from "./store.ts";
-import { aggregateUsage, toModelUsage } from "./format.ts";
+import { aggregateUsage, formatNativeRetries, toModelUsage } from "./format.ts";
 import { boundedResult, compactDetails } from "./results.ts";
 import { newRunRecord, type RunRecord, type SubagentDetails, type WorktreeInfo } from "./types.ts";
 import { chainStepCwd, createWorktree } from "./worktree.ts";
@@ -23,7 +23,8 @@ export function resultFor(details: SubagentDetails): AgentToolResult<SubagentDet
 		];
 		const body = [run.output, run.status !== "ok" && run.errorMessage ? `Error: ${run.errorMessage}` : undefined]
 			.filter(Boolean).join("\n");
-		return `### ${run.agent}: ${run.status}\n${body || "(no output preview)"}\n\n${refs.join("\n")}`;
+		const retries = run.nativeRetries ? ` · ${formatNativeRetries(run.nativeRetries)}` : "";
+		return `### ${run.agent}: ${run.status}${retries}\n${body || "(no output preview)"}\n\n${refs.join("\n")}`;
 	});
 	return boundedResult(
 		`${published.mode}: ${published.status ?? "running"}${published.errorMessage ? ` — ${published.errorMessage}` : ""}\n\n${outputs.join("\n\n")}\n\nFull output: subagent_run_output with a run ID; previews are not output contracts.`,

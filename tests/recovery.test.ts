@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { newRunRecord } from "../src/types.ts";
-import { loadRunById, saveRun, STATE_DIR } from "../src/store.ts";
+import { listRuns, loadRunById, saveRun, STATE_DIR } from "../src/store.ts";
 import { TaskManager, serializeTask } from "../src/tasks.ts";
 import { buildPlan } from "../src/plan.ts";
 import { writeJson } from "../src/files.ts";
@@ -31,16 +31,21 @@ test("dead dispatcher/child records become resumable interrupted runs; live owne
 	run.ownerPid = 2147483647; // outside the OS PID range
 	run.childPid = 2147483646;
 	run.status = "running";
+	run.nativeRetries = { count: 1, totalDelayMs: 2000, attempt: 1, maxAttempts: 1, delayMs: 2000,
+		status: "retrying", recovered: 0, exhausted: 0 };
 	run.sessionFile = path.join(temp, "saved-session.jsonl");
 	fs.writeFileSync(run.sessionFile, "");
 	saveRun(run);
 	const interrupted = loadRunById(run.id)!;
 	assert.equal(interrupted.status, "interrupted");
+	assert.equal(interrupted.nativeRetries?.status, "interrupted");
+	assert.equal(listRuns(1)[0].nativeRetries?.status, "interrupted");
 	const plan = buildPlan({ resume: run.id, task: "continue" }, [agent], defaults, null, interrupted);
 	assert.equal(plan.resumeFrom?.id, run.id);
 	run.ownerPid = process.pid;
 	saveRun(run);
 	const active = loadRunById(run.id)!;
 	assert.equal(active.status, "running");
+	assert.equal(active.nativeRetries?.status, "retrying");
 	assert.throws(() => buildPlan({ resume: run.id, task: "continue" }, [agent], defaults, null, active), /settled run/);
 });

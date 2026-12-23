@@ -133,6 +133,36 @@ rl.on("line", async (line) => {
 		process.stdout.write("not json\n");
 		return;
 	}
+	if (scenario.startsWith("native-")) {
+		const retry = (delayMs) => {
+			record({ ...assistant("", 1, "error", "429: busy"), subagentsExUsageEventId: `limited-${messages.length}` });
+			send({ type: "agent_end", willRetry: true });
+			send({ type: "auto_retry_start", attempt: 1, maxAttempts: 1, delayMs,
+				errorMessage: "Error: 429: private-retry-body" });
+		};
+		if (scenario === "native-replay") {
+			retry(5);
+			if (sessionFile.endsWith("-1.jsonl")) {
+				record(assistant("", 2, "error", "503: unavailable"));
+				send({ type: "auto_retry_end", attempt: 1, success: false, finalError: "503: unavailable" });
+				return settle();
+			}
+			record(assistant("tool", 2, "toolUse"));
+			send({ type: "auto_retry_end", attempt: 1, success: true });
+			retry(10);
+		} else {
+			retry(800);
+			if (scenario === "native-hang") return;
+			if (scenario === "native-cancel") {
+				send({ type: "auto_retry_end", attempt: 1, success: false, finalError: "Retry cancelled" });
+				return send({ type: "agent_settled", aborted: true });
+			}
+			await new Promise((resolve) => setTimeout(resolve, 800));
+		}
+		record(assistant("recovered", 3));
+		send({ type: "auto_retry_end", attempt: 1, success: true });
+		return settle();
+	}
 	if (scenario === "recovered") {
 		record(assistant("", 1, "error", "transient failure"));
 		send({ type: "agent_end" }); // Not settled; pi may retry after this event.

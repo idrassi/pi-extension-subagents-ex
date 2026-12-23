@@ -142,6 +142,18 @@ test("task-list tool publishes bounded pages without skipping summaries or losin
 	await f.handlers.get("session_shutdown")!();
 });
 
+test("budget command shows per-provider request usage alongside the global cap", async (t) => {
+	const key = "PI_SUBAGENTS_EX_MAX_REQUESTS_BY_PROVIDER";
+	t.after(() => { delete process.env[key]; });
+	process.env[key] = '{"nano-gpt":1}';
+	const f = fixture();
+	let text = "";
+	f.ctx.ui.notify = (message: string) => { text = message; };
+	await f.commands.get("agents-budget").handler("", f.ctx);
+	assert.match(text, /0\/20 model requests \(nano-gpt 0\/1\)/);
+	await f.handlers.get("session_shutdown")!();
+});
+
 test("budget command displays unlimited defaults without losing totals", async () => {
 	const f = fixture();
 	let text = "";

@@ -33,6 +33,65 @@ test("RPC recovery clears transient errors, ignores intermediate agent_end, and 
 	assert.ok(Math.abs(run.usage.cost - 0.3) < 1e-9);
 });
 
+test("native retry sequences reset on recovery; task replay isolates attempts and retains totals", async () => {
+	const run = await runnerFor("native-replay").run(defaults, agent, "test", { retries: 1 });
+	assert.equal(run.status, "ok", run.errorMessage);
+	assert.equal(run.errorMessage, undefined);
+	assert.equal(run.attempts, 2);
+	const saved = loadRunById(run.id)!;
+	const [first, second] = saved.attemptHistory!;
+	assert.deepEqual(first.nativeRetries, {
+		count: 1, totalDelayMs: 5, recovered: 0, exhausted: 1, attempt: 1, maxAttempts: 1,
+		delayMs: 5, status: "exhausted", httpStatus: 503,
+	});
+	assert.deepEqual(second.nativeRetries, {
+		count: 2, totalDelayMs: 15, recovered: 2, exhausted: 0, attempt: 1, maxAttempts: 1,
+		delayMs: 10, status: "recovered", httpStatus: 429,
+	});
+	assert.deepEqual(saved.nativeRetries, { ...second.nativeRetries, count: 3, totalDelayMs: 20, exhausted: 1 });
+	assert.equal(saved.usage.turns, 6);
+	assert.doesNotMatch(JSON.stringify(saved), /private-retry-body/);
+});
+
+test("native backoff outlives the stall window, but a lost retry still times out", { timeout: 8000 }, async () => {
+	const recovered = await runnerFor("native-backoff", { stallTimeoutMs: 400 }).run(defaults, agent, "test");
+	assert.equal(recovered.status, "ok", recovered.errorMessage);
+	assert.equal(recovered.nativeRetries?.status, "recovered");
+	const lost = await runnerFor("native-hang", { stallTimeoutMs: 400 }).run(defaults, agent, "test", { retries: 1 });
+	assert.equal(lost.status, "timeout");
+	assert.match(lost.errorMessage!, /stall timeout/);
+	assert.equal(lost.attempts, 1);
+	assert.equal(lost.nativeRetries?.status, "interrupted");
+	assert.equal(lost.nativeRetries?.exhausted, 0);
+});
+
+test("Pi cancellation on the last native retry is neither exhaustion nor a replayable error", async () => {
+	const run = await runnerFor("native-cancel").run(defaults, agent, "test", { retries: 2 });
+	assert.equal(run.status, "aborted");
+	assert.equal(run.attempts, 1);
+	assert.equal(run.nativeRetries?.status, "cancelled");
+	assert.equal(run.nativeRetries?.exhausted, 0);
+});
+
+test("cancellation and total deadlines still stop a child during native backoff", { timeout: 8000 }, async () => {
+	for (const cancel of [true, false]) {
+		const controller = new AbortController();
+		const runner = runnerFor("native-hang", { stallTimeoutMs: 300 });
+		const run = await runner.run(defaults, agent, "test", { retries: 2, timeoutSeconds: cancel ? 5 : 0.7 },
+			undefined, controller.signal, (r) => {
+				if (cancel && r.nativeRetries?.status === "retrying") controller.abort();
+			});
+		assert.equal(run.status, cancel ? "aborted" : "timeout");
+		assert.match(run.errorMessage!, cancel ? /cancelled/ : /Timed out after 0.7s/);
+		assert.equal(run.attempts, 1);
+		const saved = loadRunById(run.id)!;
+		assert.equal(saved.nativeRetries?.status, cancel ? "cancelled" : "interrupted");
+		assert.equal(saved.nativeRetries?.exhausted, 0);
+		assert.deepEqual(saved.attemptHistory![0].nativeRetries, saved.nativeRetries);
+		assert.deepEqual((await runner.scheduler.snapshot()).leases, []);
+	}
+});
+
 test("streaming checkpoints and observers coalesce bursts but settlement retains every message", { timeout: 15000 }, async () => {
 	const runner = runnerFor("message-burst");
 	let updates = 0;

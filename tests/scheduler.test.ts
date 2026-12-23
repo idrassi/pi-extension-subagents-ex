@@ -108,6 +108,29 @@ test("environment limits are parsed and enforced", async (t) => {
 	await release();
 });
 
+test("provider limits are fixed at tree creation and are not backfilled from the environment", async (t) => {
+	const env = "PI_SUBAGENTS_EX_MAX_REQUESTS_BY_PROVIDER";
+	t.after(() => { delete process.env[env]; });
+	const old = new Scheduler();
+	await old.addCost(0);
+	const before = fingerprint(old.file);
+	const caps = { "nano-gpt": 1, "llama.cpp": 128 };
+	process.env[env] = JSON.stringify(caps);
+	const fresh = new Scheduler();
+	const preview = await fresh.snapshot();
+	assert.deepEqual(preview.limits.maxRequestsByProvider, caps);
+	preview.limits.maxRequestsByProvider["nano-gpt"] = 3;
+	assert.equal(fs.existsSync(fresh.file), false);
+	await fresh.addCost(0);
+
+	process.env[env] = '{"other":2}';
+	assert.deepEqual((await new Scheduler(fresh.id).snapshot()).limits.maxRequestsByProvider, caps);
+	const resumed = new Scheduler(old.id);
+	assert.equal(Object.hasOwn((await resumed.snapshot()).limits, "maxRequestsByProvider"), false);
+	await resumed.addCost(0);
+	assert.deepEqual(fingerprint(old.file), before);
+});
+
 test("separate processes share one admission limit without losing updates", { timeout: 15000 }, async () => {
 	const scheduler = new Scheduler(undefined, { concurrency: 2 });
 	await scheduler.addCost(0); // A mutation, not snapshot(), establishes this tree's configured limits.
@@ -347,6 +370,68 @@ test("request cap is independent of execution concurrency and process capacity",
 	}
 });
 
+test("request admission skips saturated providers but stays FIFO among eligible waiters", { timeout: 5000 }, async (t) => {
+	const scheduler = new Scheduler(undefined, { maxRequests: 2, maxRequestsByProvider: { "nano-gpt": 1 } });
+	const first = await scheduler.acquireRequest("first", t.signal, undefined, "nano-gpt");
+	const peer = new Scheduler(scheduler.id, { maxRequestsByProvider: { "nano-gpt": 2 } });
+	const waiting: string[] = [];
+	const start = (id: string, provider?: string) => {
+		const pending = peer.acquireRequest(id, t.signal, (wait) => { if (wait) waiting.push(id); }, provider);
+		void pending.catch(() => {});
+		return pending;
+	};
+	const active = async () => (await scheduler.snapshot()).requests.filter((r) => r.active).map((r) => r.id);
+
+	const second = start("second", "nano-gpt");
+	await until(() => waiting.includes("second"));
+	const other = await start("other", "uncapped");
+	assert.deepEqual(await active(), ["first", "other"]);
+	const next = start("next", "uncapped");
+	await until(() => waiting.includes("next"));
+	const unknown = start("unknown");
+	await until(() => waiting.includes("unknown"));
+
+	await other();
+	const releaseNext = await next;
+	assert.deepEqual(await active(), ["first", "next"]);
+	await first();
+	const releaseSecond = await second;
+	assert.deepEqual(await active(), ["second", "next"]);
+	await releaseNext();
+	const releaseUnknown = await unknown;
+	assert.deepEqual(await active(), ["second", "unknown"]);
+	await releaseSecond();
+	await releaseUnknown();
+	assert.deepEqual((await scheduler.snapshot()).requests, []);
+});
+
+test("provider-only waits share the queue, deduplicate retries and clean up on abort", { timeout: 5000 }, async (t) => {
+	const scheduler = new Scheduler(undefined, { maxRequests: 3, maxRequestsByProvider: { local: 2 }, maxQueued: 1 });
+	const start = (id: string, provider = "local") => scheduler.acquireRequest(id, t.signal, undefined, provider);
+	const first = await start("first");
+	const second = await start("second");
+	const retry = await start("second");
+	const controller = new AbortController();
+	const waits: boolean[] = [];
+	const cancelled = assert.rejects(scheduler.acquireRequest("waiting", controller.signal, (w) => waits.push(w), "local"), /abort/i);
+	try {
+		await until(() => waits.length === 1);
+		const before = fingerprint(scheduler.file);
+		await assert.rejects(() => start("overflow"), /waiting queue limit/);
+		assert.deepEqual(fingerprint(scheduler.file), before);
+		const other = await start("other", "another");
+		await other();
+	} finally {
+		controller.abort();
+		await cancelled;
+		await retry();
+		await second();
+		await first();
+	}
+	assert.deepEqual(waits, [true, false]);
+	assert.deepEqual((await scheduler.snapshot()).requests, []);
+});
+
 test("worker and request waiters share a bounded queue and request overflow leaves no receipt", async () => {
 	const scheduler = new Scheduler(undefined, { concurrency: 1, maxRequests: 1, maxQueued: 1 });
 	const release = await scheduler.acquire("worker");
@@ -502,7 +587,8 @@ test("legacy migration preserves saved limits, consumption, usage, and dedup rec
 	writeJson(scheduler.file, legacy);
 	const before = fingerprint(scheduler.file);
 	const other = new Scheduler(scheduler.id, {
-		concurrency: 32, maxProcesses: 1, maxQueued: 1, maxRequests: 1, maxRuns: 1, maxTurns: 1, maxCost: 0.01,
+		concurrency: 32, maxProcesses: 1, maxQueued: 1, maxRequests: 1, maxRequestsByProvider: { local: 1 },
+		maxRuns: 1, maxTurns: 1, maxCost: 0.01,
 	});
 	const restored = await other.snapshot();
 	assert.deepEqual(restored.limits, { ...legacy.limits, ...defaultCaps });
@@ -548,6 +634,25 @@ test("new cap values enforce integer ranges for options and environment", () => 
 		assert.doesNotThrow(() => new Scheduler(undefined, { [key]: 1 }));
 		assert.doesNotThrow(() => new Scheduler(undefined, { [key]: max }));
 	}
+});
+
+test("provider limits require bounded provider IDs and integer JSON values in options and environment", (t) => {
+	const env = "PI_SUBAGENTS_EX_MAX_REQUESTS_BY_PROVIDER";
+	t.after(() => { delete process.env[env]; });
+	const invalid: unknown[] = [
+		null, false, "string", [], 42, new Date(0),
+		...["", " ", " leading", "trailing ", "a\nb", "a/model", "__proto__", "a".repeat(129)].map((key) => ({ [key]: 1 })),
+		...[null, true, "2", 0, -1, 1.5, 129, NaN, Infinity, {}, []].map((cap) => ({ local: cap })),
+		Object.fromEntries(Array.from({ length: 129 }, (_, i) => [`p${i}`, 1])),
+	];
+	for (const value of invalid) {
+		assert.throws(() => new Scheduler(undefined, { maxRequestsByProvider: value as Record<string, number> }), /maxRequestsByProvider/);
+		process.env[env] = JSON.stringify(value);
+		assert.throws(() => new Scheduler(), new RegExp(env));
+	}
+	process.env[env] = "{bad json";
+	assert.throws(() => new Scheduler(), new RegExp(env));
+	assert.doesNotThrow(() => new Scheduler(undefined, { maxRequestsByProvider: { ["a".repeat(128)]: 128 } }));
 });
 
 test("separate processes share independent live-process and streamed-request caps", { timeout: 15000 }, async () => {

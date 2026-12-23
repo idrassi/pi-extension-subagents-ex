@@ -189,6 +189,36 @@ test("generic sanitation preserves all usage fields on legacy provenance-only re
 	}
 });
 
+test("native progress and exhaustion survive bounded publication and both TUI layouts", () => {
+	const raw = run(0, "");
+	raw.status = "running";
+	raw.nativeRetries = {
+		count: 3, totalDelayMs: 14000, recovered: 0, exhausted: 0,
+		attempt: 3, maxAttempts: 3, delayMs: 8000, status: "retrying", httpStatus: 429,
+	};
+	for (const expanded of [false, true]) {
+		for (const records of [[raw], [raw, run(1, "")]]) {
+			const result = resultFor({ ...details(records), status: "running" });
+			assertBounded(result);
+			assert.notEqual(result.details.results[0].nativeRetries, raw.nativeRetries);
+			assert.deepEqual(compactDetails(result.details), result.details);
+			const view = renderSubagentResult(result, { expanded }, theme).render(120).join("\n");
+			assert.match(view, /task attempt 2/);
+			assert.match(view, /Pi retry 3\/3 · 8s backoff · HTTP 429/);
+			assert.doesNotMatch(view, /exhausted/);
+		}
+	}
+	raw.status = "error";
+	raw.nativeRetries = { ...raw.nativeRetries, status: "exhausted", exhausted: 1 };
+	raw.errorMessage = "429: upstream_rate_limited";
+	const result = resultFor({ ...details([raw]), status: "error" });
+	for (const view of [(result.content[0] as any).text, ...[false, true].map((expanded) =>
+		renderSubagentResult(result, { expanded }, theme).render(120).join("\n"))]) {
+		assert.match(view, /Pi retries: 3 · 1 exhausted \(3\/3\) · 14s backoff/);
+		assert.equal(view.match(/upstream_rate_limited/g)?.length, 1);
+	}
+});
+
 test("startup errors appear once in result text and TUI, including legacy error previews", () => {
 	const raw = run(0, "");
 	raw.status = "timeout";

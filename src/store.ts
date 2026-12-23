@@ -7,7 +7,8 @@ import lockfile from "proper-lockfile";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { type DisplayItem, getDisplayItems, getFinalOutput, truncateToBytes } from "./format.ts";
 import { isProcessAlive, readJson, withLock, writeJson } from "./files.ts";
-import type { AttemptRecord, RunRecord, RunStatus, WorktreeInfo } from "./types.ts";
+import { interruptRetry } from "./native-retry.ts";
+import type { AttemptRecord, NativeRetryStats, RunRecord, RunStatus, WorktreeInfo } from "./types.ts";
 
 export const STATE_DIR = path.join(getAgentDir(), "subagents-ex");
 export const RUNS_DIR = path.join(STATE_DIR, "runs");
@@ -30,6 +31,8 @@ export interface RunSummary {
 	durationMs: number;
 	agent: string;
 	status: RunStatus;
+	attempts?: number;
+	nativeRetries?: NativeRetryStats;
 	task: string;
 	cost: number;
 	model?: string;
@@ -164,11 +167,13 @@ function classify(run: StoredRun): StoredRun {
 		run.status = "interrupted";
 		run.endedAt = run.startedAt + run.durationMs;
 		run.errorMessage = INTERRUPTED;
+		interruptRetry(run);
 		const attempt = run.attemptHistory?.at(-1);
 		if (attempt && !attempt.endedAt) {
 			attempt.status = "interrupted";
 			attempt.endedAt = run.endedAt;
 			attempt.errorMessage = INTERRUPTED;
+			interruptRetry(attempt);
 		}
 	}
 	return run;
@@ -178,7 +183,7 @@ function summary(data: Pick<CheckpointData, "record" | "ts" | "durationMs">, fil
 	return {
 		id: r.id, file, ts: data.ts, durationMs: data.durationMs, agent: r.agent,
 		task: truncateToBytes(task, 512).text,
-		status: r.status, cost: r.usage?.cost ?? 0,
+		status: r.status, attempts: r.attempts, nativeRetries: r.nativeRetries, cost: r.usage?.cost ?? 0,
 		model: r.model, cwd: r.cwd,
 	};
 }
@@ -598,6 +603,7 @@ function history(): HistoryEntry[] {
 			}
 		} catch { /* A corrupt/concurrently pruned run must not hide other metadata. */ }
 	}
+	for (const { run } of entries) if (run.status === "interrupted") interruptRetry(run);
 	return entries.sort((a, b) => b.run.ts - a.run.ts || (a.run.id < b.run.id ? 1 : a.run.id > b.run.id ? -1 : 0));
 }
 
